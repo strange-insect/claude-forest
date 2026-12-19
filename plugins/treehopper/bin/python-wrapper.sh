@@ -32,6 +32,9 @@
 #   - conda モード: conda run --no-capture-output -p <prefix> <absolute-python> で exec
 #     (--no-capture-output が無いと conda 側で stdin/stdout/stderr が捕捉され、
 #      heredoc などで渡した stdin が子プロセスに届かない — conda/conda#9412 系)
+#
+# NOTE: Windows の conda run は改行を含む引数を受け付けない。wrapper 内部で conda run に渡す
+#       Python コードは -c ではなく bin/ 配下のスクリプトにする。
 
 set -euo pipefail
 
@@ -146,6 +149,7 @@ _pw_find_conda_prefix() {
 # conda 環境の検証
 # conda run の exit code は信頼できない場合がある (conda/conda#9599) ため
 # sentinel 出力と interpreter の所属環境で判定する。
+# 検証に失敗した場合は、原因を確認できるよう conda run の出力を stderr に出す。
 _pw_validate_conda_env() {
   local env_name="$1" prefix candidate out
   _PW_CONDA_PREFIX=""
@@ -153,23 +157,15 @@ _pw_validate_conda_env() {
 
   prefix="$(_pw_find_conda_prefix "${env_name}")" || return 1
   for candidate in "${prefix}/bin/python" "${prefix}/python.exe"; do
-    out="$(conda run --no-capture-output -p "${prefix}" "${candidate}" -c '
-import os
-import sys
-
-normalize = lambda value: os.path.normcase(os.path.realpath(os.path.abspath(value)))
-valid = (
-    sys.version_info >= (3, 10)
-    and normalize(sys.prefix) == normalize(sys.argv[1])
-    and normalize(sys.executable) == normalize(sys.argv[2])
-)
-sys.stdout.write("__plugin_python_ok__" if valid else "")
-' "${prefix}" "${candidate}" 2>/dev/null)" || true
-    if [[ "${out%$'\r'}" == "__plugin_python_ok__" ]]; then
+    [[ -f "${candidate}" ]] || continue
+    out="$(conda run --no-capture-output -p "${prefix}" "${candidate}" \
+      "${CLAUDE_PLUGIN_ROOT}/bin/_conda_env_check.py" "${prefix}" "${candidate}" 2>&1)" || true
+    if [[ "${out}" == *__plugin_python_ok__* ]]; then
       _PW_CONDA_PREFIX="${prefix}"
       _PW_CONDA_PYTHON="${candidate}"
       return 0
     fi
+    printf 'WARN: conda environment validation failed: %s\n%s\n' "${candidate}" "${out}" >&2
   done
   return 1
 }
@@ -362,24 +358,13 @@ MSG
 
 # 選択済み interpreter の識別情報を取得する。
 _pw_get_interpreter_identity() {
-  local code out
-  code='import json, os, sys
-executable = os.path.normcase(os.path.realpath(os.path.abspath(sys.executable)))
-prefix = os.path.normcase(os.path.realpath(os.path.abspath(sys.prefix)))
-stat = os.stat(executable)
-identity = {
-    "executable": executable,
-    "prefix": prefix,
-    "stat": [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns],
-    "version": list(sys.version_info[:3]),
-}
-sys.stdout.write(json.dumps(identity, sort_keys=True, separators=(",", ":")))'
+  local script="${CLAUDE_PLUGIN_ROOT}/bin/_interpreter_identity.py" out
 
   if [[ -n "${!_PW_CONDA_ENV_VAR:-}" ]]; then
     [[ -n "${_PW_CONDA_PREFIX}" && -n "${_PW_CONDA_PYTHON}" ]] || return 1
-    out="$(conda run --no-capture-output -p "${_PW_CONDA_PREFIX}" "${_PW_CONDA_PYTHON}" -c "${code}" 2>/dev/null)" || return 1
+    out="$(conda run --no-capture-output -p "${_PW_CONDA_PREFIX}" "${_PW_CONDA_PYTHON}" "${script}" 2>/dev/null)" || return 1
   elif [[ -n "${!_PW_PYTHON_VAR:-}" ]]; then
-    out="$("${!_PW_PYTHON_VAR}" -c "${code}" 2>/dev/null)" || return 1
+    out="$("${!_PW_PYTHON_VAR}" "${script}" 2>/dev/null)" || return 1
   else
     return 1
   fi
@@ -414,17 +399,8 @@ _pw_install_requirements() {
       _pw_print_requirements_failed
       return 1
     }
-    pip_out="$(conda run --no-capture-output -p "${_PW_CONDA_PREFIX}" "${_PW_CONDA_PYTHON}" -c '
-import subprocess
-import sys
-
-result = subprocess.run(
-    [sys.executable, "-m", "pip", "install", "-r", sys.argv[1], "-q", "--disable-pip-version-check"],
-    stdout=subprocess.DEVNULL,
-)
-sys.stdout.write("__plugin_pip_ok__" if result.returncode == 0 else "")
-raise SystemExit(result.returncode)
-' "${req_file}")" || true
+    pip_out="$(conda run --no-capture-output -p "${_PW_CONDA_PREFIX}" "${_PW_CONDA_PYTHON}" \
+      "${CLAUDE_PLUGIN_ROOT}/bin/_pip_install.py" "${req_file}")" || true
     if [[ "${pip_out%$'\r'}" != "__plugin_pip_ok__" ]]; then
       _pw_print_requirements_failed
       return 1

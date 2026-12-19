@@ -121,7 +121,7 @@ skill の `context: fork` は現時点では記憶（メッセージ履歴）を
 
 ## 共通モジュールはプラグイン間で同一内容とする
 
-複数プラグインが同名で持つモジュール（`bin/python-wrapper.sh` / `bin/ask-pipeline.py` / `bin/save-ask-log.py` / `bin/_ask_log.py` / `bin/_runtime_check.py` / `bin/task-control.py` / `bin/task-supervisor.py` / `bin/_task_run_store.py` / `agents/_ask_common.py` / `agents/development-guidelines.txt` / `hooks/session-start.sh` / `hooks/subagent-start.sh`）と、CLI ごとに名前が異なるレビュー観点定義（`agents/*-review-guidelines.txt`）・作業報告形式の定義（`agents/*-task-guidelines.txt`）は、全プラグインで同一内容とする。
+複数プラグインが同名で持つモジュール（`bin/python-wrapper.sh` / `bin/ask-pipeline.py` / `bin/save-ask-log.py` / `bin/_ask_log.py` / `bin/_runtime_check.py` / `bin/_conda_env_check.py` / `bin/_interpreter_identity.py` / `bin/_pip_install.py` / `bin/task-control.py` / `bin/task-supervisor.py` / `bin/_task_run_store.py` / `agents/_ask_common.py` / `agents/development-guidelines.txt` / `hooks/session-start.sh` / `hooks/subagent-start.sh`）と、CLI ごとに名前が異なるレビュー観点定義（`agents/*-review-guidelines.txt`）・作業報告形式の定義（`agents/*-task-guidelines.txt`）は、全プラグインで同一内容とする。
 
 CLI 固有の差異は steering backend（`agents/_steer_<cli>.py`）に閉じ込める。
 

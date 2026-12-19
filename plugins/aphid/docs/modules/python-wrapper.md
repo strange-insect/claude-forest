@@ -18,6 +18,8 @@ Python スクリプトを実行するための共通エントリポイント。a
 "${CLAUDE_PLUGIN_ROOT}/bin/python-wrapper.sh" -m <package> [args...]
 ```
 
+Windows の conda モードでは、改行を含む引数を渡せない（`conda run` が受け付けないため）。
+
 ## Python 実行環境の解決順序
 
 起動時に以下の 2 フェーズで有効な Python 環境を探す。
@@ -96,4 +98,5 @@ exec 直前に requirements 本文と使用する interpreter の識別情報を
 |---|---|
 | 有効な Python が PATH 上に見つからない | `Python runtime for this plugin could not be prepared. Install pyenv, conda, python3, or python and make it available on PATH.` |
 | 環境作成に失敗した | `Python runtime for this plugin could not be prepared. Failed to create the plugin Python environment.` |
+| conda 環境の Python を検証できなかった | `WARN: conda environment validation failed: <python>` に続けて `conda run` の出力 |
 | 必須依存パッケージのインストールに失敗した | `ERROR: Required Python dependencies for this plugin could not be installed. The requested Python process was not started.` |
