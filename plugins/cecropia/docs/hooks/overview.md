@@ -21,30 +21,47 @@
 
 ## SessionStart（direnv-load）
 
-セッション開始時に `direnv export bash` を実行し、その出力を `CLAUDE_ENV_FILE` に追記する。これにより `.envrc` で定義した環境変数が Bash ツールの実行時に読み込まれる。
+SessionStart の発火（`startup` / `resume` / `clear` / `compact`）ごとに `.envrc` を direnv で評価し、その結果を `CLAUDE_ENV_FILE` に書き出す。これにより `.envrc` で定義した環境変数が Bash ツールの実行時に読み込まれる。評価と書き出しは `bin/direnv-load.py` が行う。
 
-`CLAUDE_ENV_FILE` はシェルとして source されるため、`direnv export bash` が出力する `export FOO=$'...';` 形式をそのまま追記できる。
+### 評価の手順
+
+1. Claude Code の起動元のシェルで direnv を適用済みの場合、`DIRENV_DIFF` に記録された適用前後の値をもとに、その適用分をフックの環境から取り消す
+    - `PATH` 以外の変数は適用前の値に戻し、適用前に未定義だった変数は未定義に戻す
+    - `PATH` は適用で追加された要素だけを取り除き、それ以外の要素（Git Bash が追加する `/usr/bin` など）は残す。要素は末尾の区切り文字の有無を無視して比べ、Windows では大文字小文字の違いも無視する
+    - `TERM` は取り消さない。Windows の direnv は `.envrc` を MSYS の bash で評価し、MSYS は `TERM` が未設定なら自ら設定するため、PowerShell などから適用すると `.envrc` に無い `TERM` が適用分として記録される
+2. `DIRENV_*` を外した環境で `direnv export json` を実行し、`.envrc` を評価する
+3. 評価後の環境とフックの環境で値が異なる変数を書き出す
+
+`DIRENV_DIFF` を解釈できない場合は、手順 1 を行わずに評価し、その旨を stderr に出力する。この場合、起動元のシェルで適用済みの設定に重ねて評価するため、起動後に `.envrc` から削除した設定は残る。
+
+### 書き出す内容
+
+`CLAUDE_ENV_FILE` はシェルとして source され、他のフックも書き込む。このフックは書き出した内容を `# >>> cecropia direnv-load >>>` と `# <<< cecropia direnv-load <<<` の行で囲み、実行のたびにその範囲だけを置き換える。書き出す内容が無い場合は範囲ごと削除する。
+
+| 対象 | 書き出す内容 |
+|---|---|
+| 評価後に値が変わった環境変数 | `export NAME=<値>` |
+| 評価後に未定義になった環境変数 | `unset NAME` |
+| `DIRENV_*` | 書き出さない（ディレクトリ移動時に環境を切り替えるための direnv の内部変数で、Bash ツールでは使わない） |
+
+Windows（Git Bash）では、Windows 形式の `PATH` を `cygpath -u -p` で Git Bash の形式に変換して書き出す。
 
 ### 安全性
 
 | 状況 | 動作 |
 |---|---|
-| direnv が PATH に無い | 何もせず終了する |
+| direnv が PATH に無い | 何も書き出さない |
 | `.envrc` が未 allow | direnv はユーザー定義の変数を出力しないため、環境変数は設定されない。`direnv allow` が必要 |
-| `.envrc` の読み込みに失敗 | 環境変数は設定されない。`additionalContext` で対処方法をセッションに伝える |
-| `.envrc` が存在しない | 追記される内容が無く、環境は変わらない |
+| `.envrc` の読み込みに失敗 | 何も書き出さない。`additionalContext` で対処方法をセッションに伝える |
+| `.envrc` が存在しない | 起動元のシェルで適用済みの設定だけを取り消す。適用済みの設定が無ければ書き出す内容は無い |
 
-いずれの場合も `exit 0` で終了し、後続処理を止めない。
-
-`direnv export bash` が非 0 で終了した場合を「読み込み失敗」として扱う。hook が知り得るのは終了コードだけで原因は特定できないため、通知は `direnv allow` の案内に限定せず、direnv 側のエラー確認も促す内容にしている。
+`direnv export json` が非 0 で終了した場合を「読み込み失敗」として扱う。hook が知り得るのは終了コードだけで原因は特定できないため、通知は `direnv allow` の案内に限定せず、direnv 側のエラー確認も促す内容にしている。
 
 非 0 になるのは未 allow のほか、`.envrc` 内で `strict_env` を有効にしたうえで未定義変数を参照した場合や、`.envrc` が非 0 で終了した場合である。なお `.envrc` 内のコマンドが失敗した場合や構文エラーがある場合、direnv は 0 で終了し、成功した分の変数だけを出力する（この場合 hook は通知しない）。明示的に `direnv deny` した場合も 0 で終了するため、通知の対象外となる。
 
 ### 制約
 
-セッション開始時に 1 回だけ評価する。セッション中に `.envrc` を変更した場合や、別の `.envrc` を持つディレクトリへ移動した場合は反映されない。反映するにはセッションを開始し直す。
-
-direnv 連携は Linux / macOS での利用を想定している。Windows（Git Bash）では未検証である。direnv が PATH に無い環境では何もせず終了するため、未インストールでもセッションの動作に影響はない。
+SessionStart の発火時にだけ評価する。セッション中に `.envrc` を変更した場合や、別の `.envrc` を持つディレクトリへ移動した場合は、次の SessionStart（`/compact` や `/clear`、セッションの再開など）まで反映されない。
 
 ## SessionStart（development-guidelines）
 
