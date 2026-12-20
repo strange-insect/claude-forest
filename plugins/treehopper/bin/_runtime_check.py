@@ -8,12 +8,11 @@ Usage:
     <candidate-python> _runtime_check.py <candidate-path> [--base]
 
 candidate-path には呼び出し時に sys.argv[1] として候補 Python の path を渡す。
-本スクリプトは「その path で実行された Python 自身が正当な interpreter か」を
-検証するため、内部の subprocess は基本的に sys.executable を使う。
+内部の subprocess（`--version` / `-m venv --help`）は candidate-path の Python で実行する。
 
 --base を渡すと venv 整合性チェック (§2.5 condition 3) をスキップする。
-base Python 候補（pyenv / conda / system の python）は venv 配下でないため
-pyvenv.cfg が存在せず、このチェックを通らない。
+venv 配下でない Python（base Python 候補や、<PLUGIN>_PYTHON に指定されたシステムの
+Python など）は pyvenv.cfg が存在せず、このチェックを通らない。
 
 exit code:
     0  全ての §2.3 条件を満たす
@@ -85,10 +84,7 @@ def main() -> int:
         return 1
 
     # §2.5 condition 3: venv 環境の整合性
-    #   候補が plugin venv 配下（`<venv_root>/bin/python3` または `<venv_root>/Scripts/python.exe`）
-    #   なら、想定 layout の親に `pyvenv.cfg` が存在することを確認する。
-    #   base Python 候補（pyenv / conda / system python）は venv 配下でないため
-    #   --base フラグでこのチェックをスキップする。
+    #   --base が無い場合、候補の親ディレクトリが bin / Scripts なら、その親に pyvenv.cfg が存在することを確認する。
     if not is_base:
         parent_name = candidate.parent.name
         if parent_name in {"bin", "Scripts"}:
