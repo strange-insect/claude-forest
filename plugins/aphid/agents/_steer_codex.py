@@ -101,6 +101,8 @@ class CodexBackend:
             stderr=subprocess.PIPE,
             cwd=self.ctx.cwd,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             shell=use_shell,
         )

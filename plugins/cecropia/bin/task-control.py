@@ -154,11 +154,13 @@ def cmd_start(args: argparse.Namespace) -> int:
     # supervisor は subagent の子孫プロセスとして起動する。
     # stdout/stderr をログファイルへ向けるのは、パイプが埋まって supervisor が
     # ブロックするのと、呼び出し元の Bash がパイプの閉塞を待つのを避けるため。
+    # NOTE: -X utf8 は、Windows でもログファイルを UTF-8 で書かせるために付ける。
+    #       付けないと、ロケールの文字コード（cp932 など）で書かれる。
     log_path = store.supervisor_log_path(run_id)
     try:
         with log_path.open("wb") as log_fp:
             subprocess.Popen(  # noqa: S603
-                [sys.executable, str(supervisor), "--run-id", run_id],
+                [sys.executable, "-X", "utf8", str(supervisor), "--run-id", run_id],
                 stdin=subprocess.DEVNULL,
                 stdout=log_fp,
                 stderr=subprocess.STDOUT,
