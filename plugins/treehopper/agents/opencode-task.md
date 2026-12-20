@@ -54,7 +54,8 @@ opencode に作業を依頼し、完了まで見守る。
 `start` は run_id を返して即座に戻る。この run_id を以降のすべての手順で使う。
 
 注意:
-- 入力プロンプトで session_id が指定された場合に限り `--session-id` オプションを付与する
+- `--session-id` には、入力プロンプトの `session_id=` の値だけを指定する。入力プロンプトに `session_id=` が無い場合は `--session-id` を付与しない
+    - 次の値は指定しない: system-reminder の `Claude-Session:` の値（`session_...` やその一部）、環境変数 `CLAUDE_CODE_SESSION_ID`・`CLAUDE_SESSION_ID` の値、自分で作った値（`-placeholder` を付けた値など）
 - 入力プロンプトで model / effort が指定された場合に限り `--model` / `--effort` オプションを付与する。ユーザーが明示的に指定していない場合は付与しないこと（既定値が使われる）
 - 入力プロンプトで reinject_guideline=true が指定された場合に限り `--inject-fixed-prompt` オプションを付与する（false や未指定の場合は付与しない）
 - instruction の値は改変せず原文のまま記載すること。

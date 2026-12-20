@@ -59,7 +59,8 @@ model: sonnet
 標準出力にログファイルのパスが表示される。
 
 注意:
-- 入力プロンプトで session_id が指定された場合に限り `--session-id` オプションを付与する
+- `--session-id` には、入力プロンプトの `session_id=` の値だけを指定する。入力プロンプトに `session_id=` が無い場合は `--session-id` を付与しない
+    - 次の値は指定しない: system-reminder の `Claude-Session:` の値（`session_...` やその一部）、環境変数 `CLAUDE_CODE_SESSION_ID`・`CLAUDE_SESSION_ID` の値、自分で作った値（`-placeholder` を付けた値など）
 - 入力プロンプトで model / effort が指定された場合に限り `--model` / `--effort` オプションを付与する。ユーザーが明示的に指定していない場合は付与しないこと（既定値が使われる）
 - 入力プロンプトで reinject_guideline=true が指定された場合に限り `--inject-fixed-prompt` オプションを付与する（false や未指定の場合は付与しない）
 - `CLAUDE_PLUGIN_ROOT` と `CLAUDE_PLUGIN_DATA` は additionalContext で提供された値を使用し、コマンド実行時に環境変数として export する
