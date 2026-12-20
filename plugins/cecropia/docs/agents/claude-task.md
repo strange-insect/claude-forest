@@ -70,7 +70,7 @@ claude-task subagent
   │ 3. task-control.py steer            届いたメッセージを Claude へ伝達
   │ 4. wait がログパスを返したら終了
   ▼
-task-supervisor.py（subagent の子プロセス）
+task-supervisor.py
   ▼  stream-json (stdio)
 claude -p
 ```
@@ -78,8 +78,8 @@ claude -p
 `wait` は 60 秒のスライスで刻む。subagent はフォアグラウンドの Bash に入っている間
 メッセージを受け取れないため、スライスを長くすると指示を渡せない時間が延びる。
 
-supervisor は subagent の子プロセスであり、subagent の終了に伴って一緒に終了する。
-作業が終わった時点でログを書き出し、ワーカーを終了する。
+作業が終わった時点で、supervisor はログを書き出し、ワーカーを終了する。
+subagent が作業の完了を待たずに終了した場合、TaskStop で停止された場合、セッションが終了した場合は、フックが作業の中断を要求する。supervisor は作業を中断し、中断した旨をエラー情報としてログに書き出してワーカーを終了する。
 
 ## 親セッションへの応答
 
@@ -187,10 +187,12 @@ OS レベルのサンドボックスは無いため、書き込み範囲を仕�
 | 状況 | 動作 |
 |---|---|
 | `instruction` が不足 | 引数不正メッセージを出力して終了 |
+| 呼び出し元の subagent・セッションの ID が無い（PreToolUse（tag-task-start）フックが動作しなかった） | `start` が引数不正メッセージを出力して終了 |
 | `claude` 未インストール | `'claude' コマンドが見つかりません` を出力して終了 |
 | Python 3.10+ が見つからない | `python-wrapper.sh` が固定メッセージで終了 |
 | claude プロセスの起動失敗 | `start` が失敗を返す。詳細は `start` の出力に含まれる |
 | 作業中の実行エラー | `wait` がエラー内容とログのパスを返す（exit code 1） |
+| subagent が作業の完了を待たずに終了、TaskStop で停止、またはセッションが終了 | 作業を中断し、中断した旨をエラー情報としてログに書き出す |
 
 Claude の実行が途中で失敗した場合、**変更が中途半端な状態で残る可能性がある**。エラー時は `git status --short --untracked-files=all` で作業ディレクトリの状態を確認する。作業ディレクトリ外への副作用が疑われる場合はログの作業内容も確認する。
 

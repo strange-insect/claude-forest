@@ -11,9 +11,12 @@
 その合間に届いた指示を `steer` で投入する。
 
 ワーカーとの接続は Bash 呼び出しをまたいで保持する必要があるため、このプロセスが
-subagent の子プロセスとして常駐して接続を持つ。subagent が終われば道連れで終わる。
+常駐して接続を持つ。
 
 作業が終わった時点でログを書き出してワーカーを終了する。
+作業の中断を要求された場合（subagent が作業の完了を待たずに終了した場合）は、
+作業を中断し、ログを書き出してワーカーを終了する。
+Windows では、supervisor が終了した時点で、ワーカーが起動したプロセスもすべて終了する。
 
 ## backend の契約
 
@@ -113,11 +116,110 @@ def _write_log(meta: dict, session_id: str,
     return log_path.as_posix()
 
 
+def _kill_descendants_on_exit() -> None:
+    """Windows で、supervisor が終了したときに子孫プロセスをすべて終了させる。
+
+    supervisor 自身を JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE を設定した Job Object に入れる。
+    子孫プロセスは Job を引き継ぐため、親子関係をたどれないプロセス（Git Bash が起動した
+    コマンドなど）も、supervisor の終了時に Job のハンドルが閉じられた時点で終了する。
+
+    Raises:
+        OSError: Job Object を作成・設定できなかった場合
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class BasicLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint64) for name in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+        )]
+
+    class ExtendedLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BasicLimitInformation),
+            ("IoInfo", IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    job_object_extended_limit_information = 9
+    job_object_limit_kill_on_job_close = 0x2000
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = (
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+    )
+    kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+
+    # Job のハンドルは閉じない。プロセスの終了時に OS が閉じ、その時点で子孫が終了する。
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    info = ExtendedLimitInformation()
+    info.BasicLimitInformation.LimitFlags = job_object_limit_kill_on_job_close
+    if not kernel32.SetInformationJobObject(
+        job, job_object_extended_limit_information, ctypes.byref(info), ctypes.sizeof(info),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _open_output(run_id: str) -> None:
+    """stdout・stderr を supervisor.log へ向ける。"""
+    # O_BINARY: Windows では、付けないと改行が sys.stdout と C ランタイムで二重に変換される。
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    fd = os.open(store.supervisor_log_path(run_id), flags, 0o600)
+    os.dup2(fd, 1)
+    os.dup2(fd, 2)
+    os.close(fd)
+
+
+def _close_output() -> None:
+    """supervisor.log を閉じる。
+
+    Windows では、開いているファイルを含む run ディレクトリを wait が削除できないため、
+    最後の状態を書く前に閉じる。
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    fd = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(fd, 1)
+    os.dup2(fd, 2)
+    os.close(fd)
+
+
+def _finish(run_id: str, **status: object) -> None:
+    """supervisor.log を閉じてから、最後の状態を書く。"""
+    _close_output()
+    store.write_status(run_id, **status)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--run-id", required=True)
     args = parser.parse_args()
     run_id = args.run_id
+    _open_output(run_id)
 
     meta = store.read_meta(run_id)
     if not meta:
@@ -133,14 +235,16 @@ def main() -> int:
     try:
         os.chdir(ctx.cwd)
     except OSError as exc:
-        store.write_status(run_id, state=store.STATE_ERROR,
-                           error_detail=f"作業ディレクトリへ移動できません: {exc}")
+        _finish(run_id, state=store.STATE_ERROR,
+                error_detail=f"作業ディレクトリへ移動できません: {exc}")
         return 1
 
     backend = None
     error_detail = ""
 
     try:
+        if os.name == "nt":
+            _kill_descendants_on_exit()
         backend_module = _load_backend(plugin_root, agent)
         backend = backend_module.create(ctx)
         backend.start()
@@ -149,7 +253,11 @@ def main() -> int:
         backend.send_initial(str(meta.get("initial_prompt") or ""))
         store.write_status(run_id, state=store.STATE_RUNNING, session_id=backend.session_id)
 
+        stopped = False
         while backend.active and not backend.error:
+            if store.stop_requested(run_id):
+                stopped = True
+                break
             backend.pump()
             text = store.take_steer(run_id)
             if text:
@@ -159,6 +267,9 @@ def main() -> int:
 
         backend.pump()
         error_detail = backend.error
+        if stopped:
+            reason = "subagent が作業の完了を待たずに終了したため、作業を中断しました"
+            error_detail = "\n".join(part for part in (reason, error_detail) if part)
     except Exception as exc:
         error_detail = f"{exc}\n{traceback.format_exc()}"
 
@@ -183,11 +294,11 @@ def main() -> int:
         log_path = _write_log(meta, session_id or "unresolved",
                               answer, error_detail)
     except Exception as exc:
-        store.write_status(run_id, state=store.STATE_ERROR, session_id=session_id,
-                           error_detail=f"ログの書き出しに失敗しました: {exc}")
+        _finish(run_id, state=store.STATE_ERROR, session_id=session_id,
+                error_detail=f"ログの書き出しに失敗しました: {exc}")
         return 1
 
-    store.write_status(
+    _finish(
         run_id,
         state=store.STATE_ERROR if error_detail else store.STATE_SUCCESS,
         session_id=session_id,

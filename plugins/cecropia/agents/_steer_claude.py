@@ -156,20 +156,7 @@ class ClaudeBackend:
                 proc.stdin.close()
         except OSError:
             pass
-        try:
-            proc.terminate()
-            proc.wait(timeout=SHUTDOWN_WAIT)
-            return
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        try:
-            proc.kill()
-            # kill 後も wait しないとゾンビプロセスが残る
-            proc.wait(timeout=SHUTDOWN_WAIT)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            # 生き残っている場合だけ失敗として扱う
-            if proc.poll() is None:
-                raise RuntimeError(f"ワーカーを終了できませんでした: {exc}") from exc
+        common.terminate_process(proc, SHUTDOWN_WAIT)
 
     # --- 入出力 ---------------------------------------------------------------
 

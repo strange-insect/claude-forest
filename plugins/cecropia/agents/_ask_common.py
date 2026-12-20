@@ -10,6 +10,7 @@ import errno
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -28,6 +29,45 @@ def resolve_command(name: str) -> tuple[str, bool]:
     if os.name == "nt" and resolved.lower().endswith((".cmd", ".bat")):
         return resolved, True
     return resolved, False
+
+
+def terminate_process(proc: subprocess.Popen, timeout: float) -> None:
+    """起動したプロセスを終了させ、回収する。
+
+    Windows では子孫プロセスごと終了させる。npm shim（.cmd）を shell=True で起動すると
+    proc は cmd.exe を指し、cmd.exe だけを終了させても CLI の実体が残るため。
+
+    Args:
+        proc: 終了させるプロセス
+        timeout: 終了を待つ上限（秒）
+
+    Raises:
+        RuntimeError: timeout 秒以内に終了しなかった場合
+    """
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        else:
+            proc.terminate()
+        proc.wait(timeout=timeout)
+        return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        proc.kill()
+        # kill 後も wait しないとゾンビプロセスが残る
+        proc.wait(timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        # 生き残っている場合だけ失敗として扱う
+        if proc.poll() is None:
+            raise RuntimeError(f"ワーカーを終了できませんでした: {exc}") from exc
 
 
 def split_model_spec(raw: str) -> tuple[str, str]:
