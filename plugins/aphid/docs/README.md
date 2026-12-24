@@ -54,6 +54,10 @@ claude plugin install aphid@claude-forest
 |---------|------|
 | `SessionStart` | `CLAUDE_SESSION_ID` を環境変数として後続プロセスに継承させる |
 | `SubagentStart` | `CLAUDE_PLUGIN_ROOT` / `CLAUDE_PLUGIN_DATA` を additionalContext 経由で subagent に伝える |
+| `PreToolUse`（Bash） | `codex-task` の subagent が作業を開始するとき、呼び出し元の subagent とセッションの ID を作業に記録させる |
+| `SubagentStop` | `codex-task` の subagent が開始した作業のうち、実行中のものを中断させる |
+| `PostToolUse`（TaskStop） | TaskStop で停止した subagent が開始した `codex-task` の作業のうち、実行中のものを中断させる |
+| `SessionEnd` | セッションの subagent が開始した `codex-task` の作業のうち、実行中のものを中断させる |
 | `PreToolUse` | ペアリング済みの場合、指定外のセッション ID での `codex-ask` / `codex-review` 呼び出しをブロックする |
 
 詳細は [hooks](./hooks/overview.md) を参照。

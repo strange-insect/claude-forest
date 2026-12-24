@@ -8,11 +8,12 @@ run の状態は OS の一時領域に置き、task-control.py が完了結果�
 `CLAUDE_PLUGIN_DATA` は永続領域であり、実行のたびに残ると際限なく肥大化するため使わない。
 
 ディレクトリ構成 (<tempdir>/<cli>-task/<run_id>/):
-    meta.json      run の不変情報（agent / cwd / model / 初回プロンプト等）
+    meta.json      run の不変情報（agent / cwd / model / 初回プロンプト / 呼び出し元の subagent・セッションの ID 等）
     status.json    supervisor が更新する現在状態
     command.json   task-control.py → supervisor へ渡す指示
     result.json    supervisor → task-control.py へ返す指示の投入結果
-    supervisor.log supervisor の stdout / stderr
+    stop           作業の中断の要求。subagent が作業の完了を待たずに終了した時点で作られる
+    supervisor.log supervisor の stdout / stderr。supervisor が最後の状態を書く前に閉じる
 
 書き込みはすべて「一時ファイル + os.replace」で原子的に行う。読み手が
 書きかけの JSON を掴むことがないようにするため。
@@ -40,6 +41,12 @@ def runs_root(cli: str) -> Path:
     CLI ごとに分けるのは、中間 JSON の `<tempdir>/<cli>-ask/` と揃えるため。
     """
     return Path(tempfile.gettempdir()) / f"{cli}-task"
+
+
+def list_run_ids() -> list[str]:
+    """すべての CLI の、存在する run の run_id を返す。"""
+    root = Path(tempfile.gettempdir())
+    return sorted(p.parent.name for p in root.glob("*-task/*-task_*/meta.json"))
 
 
 def new_run_id(agent: str) -> str:
@@ -71,6 +78,20 @@ def steer_result_path(run_id: str) -> Path:
 
 def supervisor_log_path(run_id: str) -> Path:
     return run_dir(run_id) / "supervisor.log"
+
+
+def stop_path(run_id: str) -> Path:
+    return run_dir(run_id) / "stop"
+
+
+def request_stop(run_id: str) -> None:
+    """作業の中断を supervisor に要求する。"""
+    stop_path(run_id).touch()
+
+
+def stop_requested(run_id: str) -> bool:
+    """作業の中断が要求されているか。"""
+    return stop_path(run_id).exists()
 
 
 def _harden(path: Path) -> None:

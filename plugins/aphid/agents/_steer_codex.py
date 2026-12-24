@@ -101,6 +101,8 @@ class CodexBackend:
             stderr=subprocess.PIPE,
             cwd=self.ctx.cwd,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             shell=use_shell,
         )
@@ -177,20 +179,7 @@ class CodexBackend:
         proc = self._proc
         if proc is None:
             return
-        try:
-            proc.terminate()
-            proc.wait(timeout=SHUTDOWN_WAIT)
-            return
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        try:
-            proc.kill()
-            # kill 後も wait しないとゾンビプロセスが残る
-            proc.wait(timeout=SHUTDOWN_WAIT)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            # 生き残っている場合だけ失敗として扱う
-            if proc.poll() is None:
-                raise RuntimeError(f"ワーカーを終了できませんでした: {exc}") from exc
+        common.terminate_process(proc, SHUTDOWN_WAIT)
 
     # --- JSON-RPC -------------------------------------------------------------
 

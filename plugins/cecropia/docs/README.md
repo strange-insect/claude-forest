@@ -70,6 +70,10 @@ claude plugin install cecropia@claude-forest
 | `SessionStart`（direnv） | `.envrc` を direnv で評価し、得られた環境変数を後続の Bash 実行に継承させる |
 | `SessionStart`（development-guidelines） | 開発ガイドラインをセッションに注入する |
 | `SubagentStart` | `CLAUDE_PLUGIN_ROOT` / `CLAUDE_PLUGIN_DATA` を additionalContext 経由で subagent に伝える |
+| `PreToolUse`（Bash） | `claude-task` の subagent が作業を開始するとき、呼び出し元の subagent とセッションの ID を作業に記録させる |
+| `SubagentStop` | `claude-task` の subagent が開始した作業のうち、実行中のものを中断させる |
+| `PostToolUse`（TaskStop） | TaskStop で停止した subagent が開始した `claude-task` の作業のうち、実行中のものを中断させる |
+| `SessionEnd` | セッションの subagent が開始した `claude-task` の作業のうち、実行中のものを中断させる |
 | `PreToolUse` | ペアリング済みの場合、指定外のセッション ID での `claude-ask` / `claude-review` 呼び出しをブロックする |
 | `Stop` | エージェントが停止すべきでないときに停止しようとした場合、停止をブロックして処理を続行させる |
 

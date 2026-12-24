@@ -4,14 +4,21 @@
 呼び出し (python-wrapper.sh 経由、CLAUDE_PLUGIN_ROOT / CLAUDE_PLUGIN_DATA が必要):
     task-control.py start --agent <name> [--session-id ID] [--model M] [--effort E]
                           [--inject-fixed-prompt] [--message TEXT]
+                          --caller-agent-id ID --caller-session-id ID
     task-control.py wait  --run-id ID
     task-control.py steer --run-id ID [--text TEXT]
+    task-control.py tag-start < <PreToolUse フックの入力 JSON>
+    task-control.py stop-runs < <フックの入力 JSON>
 
 `--message` / `--text` を省略した場合は stdin から読む（複数行の指示を heredoc で渡すため）。
 
     start              → 作業を開始して run_id を返す
     wait               → 完了するか 60 秒経つまで待つ（これを繰り返す）
     steer --text "..." → 実行中の作業へ指示を投入する
+    tag-start          → start のコマンドに、呼び出し元の subagent とセッションの ID を加える
+                         （Bash の PreToolUse フックが呼ぶ）
+    stop-runs          → 終了した subagent・セッションが開始した作業のうち、実行中のものを
+                         中断させる（SubagentStop・TaskStop の PostToolUse・SessionEnd フックが呼ぶ）
 
 `wait` を短く刻むのは、subagent がフォアグラウンド Bash を抜けたときにだけ
 メインエージェントからのメッセージを受け取れるため。長い `wait` は
@@ -23,6 +30,7 @@ stdout は subagent がそのまま読めるテキスト。終了コードは 0=
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -53,6 +61,12 @@ DEVELOPMENT_GUIDELINES_REFERENCE = (
 )
 
 DEVELOPMENT_GUIDELINES_DISABLE_VAR = "CLAUDEFOREST_DISABLE_DEVELOPMENT_GUIDELINES"
+
+#: Bash コマンドのうち、start のサブコマンド名までの部分。
+START_COMMAND = re.compile(r"task-control\.py[\"']?\s+start\b")
+
+#: フックから受け取る ID の形式。
+HOOK_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -146,24 +160,27 @@ def cmd_start(args: argparse.Namespace) -> int:
         "model": args.model,
         "effort": args.effort,
         "session_id": args.session_id,
+        "caller_agent_id": args.caller_agent_id,
+        "caller_session_id": args.caller_session_id,
         "initial_prompt": _build_initial_prompt(
             plugin_root, agent, message, args.session_id, args.inject_fixed_prompt
         ),
     })
 
     # supervisor は subagent の子孫プロセスとして起動する。
-    # stdout/stderr をログファイルへ向けるのは、パイプが埋まって supervisor が
-    # ブロックするのと、呼び出し元の Bash がパイプの閉塞を待つのを避けるため。
+    # stdout/stderr は supervisor 自身が supervisor.log へ向ける。ここでパイプを渡すと、
+    # パイプが埋まって supervisor がブロックし、呼び出し元の Bash もパイプの閉塞を待つ。
+    # NOTE: -X utf8 は、Windows でもログファイルを UTF-8 で書かせるために付ける。
+    #       付けないと、ロケールの文字コード（cp932 など）で書かれる。
     log_path = store.supervisor_log_path(run_id)
     try:
-        with log_path.open("wb") as log_fp:
-            subprocess.Popen(  # noqa: S603
-                [sys.executable, str(supervisor), "--run-id", run_id],
-                stdin=subprocess.DEVNULL,
-                stdout=log_fp,
-                stderr=subprocess.STDOUT,
-                cwd=os.getcwd(),
-            )
+        subprocess.Popen(  # noqa: S603
+            [sys.executable, "-X", "utf8", str(supervisor), "--run-id", run_id],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=os.getcwd(),
+        )
     except OSError as exc:
         # supervisor が動いていない以上、この run を進める手段も片付ける者もいない。
         store.discard(run_id)
@@ -256,6 +273,69 @@ def cmd_steer(args: argparse.Namespace) -> int:
     return 1
 
 
+# --- フックから呼ばれるサブコマンド ------------------------------------------------
+
+def _read_hook_input() -> dict:
+    # フックの入力は UTF-8。Windows の sys.stdin はロケールの文字コードで読むため、バイト列から読む。
+    return json.loads(sys.stdin.buffer.read().decode("utf-8"))
+
+
+def cmd_tag_start(_args: argparse.Namespace) -> int:
+    payload = _read_hook_input()
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        die("フックの入力に tool_input がありません")
+    # heredoc の本文は対象にしない。steer の指示文などに同じ文字列が含まれる場合があるため。
+    head, heredoc_op, body = str(tool_input.get("command") or "").partition("<<")
+    if not START_COMMAND.search(head):
+        return 0
+    agent_id = str(payload.get("agent_id") or "")
+    session_id = str(payload.get("session_id") or "")
+    if not (HOOK_ID.fullmatch(agent_id) and HOOK_ID.fullmatch(session_id)):
+        die("フックの入力の agent_id または session_id が不正です")
+
+    # サブコマンド名の直後に加える。コマンドの末尾は heredoc の場合があるため。
+    caller_args = f" --caller-agent-id {agent_id} --caller-session-id {session_id}"
+    updated = dict(tool_input)
+    updated["command"] = (
+        START_COMMAND.sub(lambda m: m.group(0) + caller_args, head, count=1) + heredoc_op + body
+    )
+    print(json.dumps({
+        "hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": updated},
+    }))
+    return 0
+
+
+def _stop_target(payload: dict) -> tuple[str, str]:
+    """フックの入力から、作業を中断させる対象を (meta のキー, ID) で返す。"""
+    event = payload.get("hook_event_name")
+    if event == "SubagentStop":
+        key, value = "caller_agent_id", payload.get("agent_id")
+    elif event == "SessionEnd":
+        key, value = "caller_session_id", payload.get("session_id")
+    else:
+        # TaskStop の PostToolUse。停止したタスクが subagent の場合、タスクの ID は agent_id と同じ値
+        response = payload.get("tool_response")
+        key = "caller_agent_id"
+        value = response.get("task_id") if isinstance(response, dict) else ""
+    value = str(value or "")
+    if not value:
+        die(f"フックの入力に、{key} と照合する ID がありません")
+    return key, value
+
+
+def cmd_stop_runs(_args: argparse.Namespace) -> int:
+    key, value = _stop_target(_read_hook_input())
+    for run_id in store.list_run_ids():
+        if str(store.read_meta(run_id).get(key) or "") != value:
+            continue
+        state = str(store.read_status(run_id).get("state") or "")
+        if state in (store.STATE_SUCCESS, store.STATE_ERROR):
+            continue
+        store.request_stop(run_id)
+    return 0
+
+
 # --- entry --------------------------------------------------------------------
 
 def main() -> int:
@@ -269,6 +349,10 @@ def main() -> int:
     p_start.add_argument("--model", default="")
     p_start.add_argument("--effort", default="")
     p_start.add_argument("--inject-fixed-prompt", action="store_true")
+    # 呼び出し元の ID は tag-task-start フックが加える。無ければ、終了した subagent・セッションの
+    # 作業を止められないため、受け付けない。
+    p_start.add_argument("--caller-agent-id", required=True)
+    p_start.add_argument("--caller-session-id", required=True)
     p_start.set_defaults(func=cmd_start)
 
     p_wait = sub.add_parser("wait", add_help=False)
@@ -279,6 +363,12 @@ def main() -> int:
     p_steer.add_argument("--run-id", required=True)
     p_steer.add_argument("--text", default="")
     p_steer.set_defaults(func=cmd_steer)
+
+    p_tag_start = sub.add_parser("tag-start", add_help=False)
+    p_tag_start.set_defaults(func=cmd_tag_start)
+
+    p_stop_runs = sub.add_parser("stop-runs", add_help=False)
+    p_stop_runs.set_defaults(func=cmd_stop_runs)
 
     args = parser.parse_args()
     return int(args.func(args))

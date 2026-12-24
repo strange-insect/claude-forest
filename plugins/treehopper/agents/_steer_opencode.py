@@ -10,6 +10,7 @@
     POST  /session/{id}/prompt_async      {agent, parts:[{type:"text",text}]} → 即座に null
     GET   /session/{id}/message           [{info:{role,time,finish,error}, parts:[...]}, ...]
     GET   /session/status                 {"<session id>": {type: "idle"|"busy"|"retry"}, ...}
+    POST  /session/{id}/abort             実行中の処理（ツールが起動したコマンドを含む）を中断する
 
 完了判定はメッセージのポーリングで行う。
 """
@@ -120,6 +121,8 @@ class OpencodeBackend:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             shell=use_shell,
         )
@@ -231,20 +234,16 @@ class OpencodeBackend:
         proc = self._proc
         if proc is None:
             return
-        try:
-            proc.terminate()
-            proc.wait(timeout=SHUTDOWN_WAIT)
-            return
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        try:
-            proc.kill()
-            # kill 後も wait しないとゾンビプロセスが残る
-            proc.wait(timeout=SHUTDOWN_WAIT)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            # 生き残っている場合だけ失敗として扱う
-            if proc.poll() is None:
-                raise RuntimeError(f"ワーカーを終了できませんでした: {exc}") from exc
+        # NOTE: ツールが起動したコマンドは opencode serve と別のプロセスグループで動くため、
+        #       serve を終了させても残る。終了させる前にセッションを中断する。
+        #       処理していないセッションへの中断は何も変えない。
+        if self._session_id and self._base:
+            try:
+                self._call("POST", f"/session/{self._session_id}/abort",
+                           timeout=POLL_HTTP_TIMEOUT)
+            except RuntimeError as exc:
+                print(f"セッションを中断できませんでした: {exc}", file=sys.stderr)
+        common.terminate_process(proc, SHUTDOWN_WAIT)
 
     # --- 内部 -----------------------------------------------------------------
 

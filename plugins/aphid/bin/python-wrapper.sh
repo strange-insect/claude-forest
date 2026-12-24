@@ -16,22 +16,29 @@
 # 戻り値: 起動した Python プロセスの exit code を propagate する (exec 経由)。
 #
 # `<PLUGIN>_PYTHON` / `<PLUGIN>_CONDA_ENV` の確定手順:
-#   1. <PLUGIN>_PYTHON が既に set かつ §2.5 検証を満たすならそのまま使う (override / cache)
-#   2. ${CLAUDE_PLUGIN_DATA}/venv が存在し §2.5 を満たすならその Python を使う
-#      (壊れた venv は recreate せず §2.7 setup-failed で終了。recovery は <PLUGIN>_PYTHON override)
-#   3. <PLUGIN>_CONDA_ENV が既に set かつ検証を満たすならそのまま使う (cache)
-#   4. plugin 固有の conda 環境が存在し検証を満たすならその環境を使う
-#   5. 再利用できる環境が無ければ §2.4 の優先順位で新規作成する:
-#      pyenv → install target version + venv 作成
-#      conda → conda 環境作成
-#      python3/python → venv 作成
-#   6. どの段階でも有効な実行環境を得られなければ §2.7 固定メッセージで終了する
+#   Fast path（設定済みの値の再利用）
+#     1. <PLUGIN>_CONDA_ENV が set かつ検証を満たすならその conda 環境を使う (cache)
+#     2. <PLUGIN>_PYTHON が set かつ検証を満たすならその Python を使う (override / cache)
+#        (満たさない場合は WARN を出力して Full resolution へ進む)
+#   Full resolution（環境の解決）
+#     3. ${CLAUDE_PLUGIN_DATA}/venv が存在し §2.5 を満たすならその Python を使う
+#        (壊れた venv は recreate せず §2.7 setup-failed で終了。recovery は <PLUGIN>_PYTHON override)
+#     4. plugin 固有の conda 環境が存在し検証を満たすならその環境を使う
+#        (壊れた conda 環境は recreate せず §2.7 setup-failed で終了)
+#     5. 再利用できる環境が無ければ §2.4 の優先順位で新規作成する:
+#        pyenv → install target version + venv 作成
+#        conda → conda 環境作成
+#        python3/python → venv 作成
+#     6. どの段階でも有効な実行環境を得られなければ §2.7 固定メッセージで終了する
 #
 # 実行モードは venv と conda の 2 種:
-#   - venv モード: ${CLAUDE_PLUGIN_DATA}/venv の Python で exec
+#   - venv モード: <PLUGIN>_PYTHON の Python で exec
 #   - conda モード: conda run --no-capture-output -p <prefix> <absolute-python> で exec
 #     (--no-capture-output が無いと conda 側で stdin/stdout/stderr が捕捉され、
 #      heredoc などで渡した stdin が子プロセスに届かない — conda/conda#9412 系)
+#
+# NOTE: Windows の conda run は改行を含む引数を受け付けない。wrapper 内部で conda run に渡す
+#       Python コードは -c ではなく bin/ 配下のスクリプトにする。
 
 set -euo pipefail
 
@@ -47,6 +54,9 @@ _PW_PYTHON_TARGET_VERSION="3.12"
 # 検証済み conda 環境の内部状態
 _PW_CONDA_PREFIX=""
 _PW_CONDA_PYTHON=""
+
+# Fast path で検証を満たさなかった <PLUGIN>_CONDA_ENV の環境名（Full resolution で再検証しない）
+_PW_REJECTED_CONDA_ENV=""
 
 # §2.7 固定メッセージ（plugin ごとに考えさせず指定文言に固定する）
 _pw_print_no_runtime() {
@@ -90,6 +100,15 @@ _pw_normalize_env_for_windows() {
   done
 }
 
+# Python 実行ファイルのパスに、省略されている拡張子 `.exe` を補う。
+# Git Bash / MSYS2 上の `command -v python` などは拡張子なしのパスを返すが、
+# Windows ネイティブの Python は拡張子なしのパスを実行ファイルとして扱わない。
+_pw_with_exe_suffix() {
+  local path="$1"
+  [[ "${path}" != *.exe && -f "${path}.exe" ]] && path="${path}.exe"
+  printf '%s' "${path}"
+}
+
 # 候補検証
 #
 # shell 層 (本関数):
@@ -104,13 +123,14 @@ _pw_normalize_env_for_windows() {
 # `${out%$'\r'}` で CR を剥がす。
 #
 # 第2引数に "base" を渡すと _runtime_check.py に --base を渡し、venv 整合性チェックを
-# スキップする (base Python 候補は venv 配下でないため pyvenv.cfg が存在しない)。
+# スキップする。venv 配下でない Python（base Python 候補や、<PLUGIN>_PYTHON に指定された
+# システムの Python など）は pyvenv.cfg を持たないため、plugin venv 以外の検証で使う。
 _pw_validate_python() {
   local candidate="$1" mode="${2:-}" out runtime_args
   [[ -z "$candidate" ]] && return 1
   out="$("$candidate" -c 'import sys; sys.stdout.write("__plugin_python_ok__"); sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null)" || return 1
   [[ "${out%$'\r'}" == "__plugin_python_ok__" ]] || return 1
-  runtime_args=("$candidate")
+  runtime_args=("$(_pw_with_exe_suffix "$candidate")")
   [[ "${mode}" == "base" ]] && runtime_args+=("--base")
   "$candidate" "${CLAUDE_PLUGIN_ROOT}/bin/_runtime_check.py" "${runtime_args[@]}" >/dev/null 2>&1
 }
@@ -146,6 +166,7 @@ _pw_find_conda_prefix() {
 # conda 環境の検証
 # conda run の exit code は信頼できない場合がある (conda/conda#9599) ため
 # sentinel 出力と interpreter の所属環境で判定する。
+# 検証に失敗した場合は、原因を確認できるよう conda run の出力を stderr に出す。
 _pw_validate_conda_env() {
   local env_name="$1" prefix candidate out
   _PW_CONDA_PREFIX=""
@@ -153,23 +174,15 @@ _pw_validate_conda_env() {
 
   prefix="$(_pw_find_conda_prefix "${env_name}")" || return 1
   for candidate in "${prefix}/bin/python" "${prefix}/python.exe"; do
-    out="$(conda run --no-capture-output -p "${prefix}" "${candidate}" -c '
-import os
-import sys
-
-normalize = lambda value: os.path.normcase(os.path.realpath(os.path.abspath(value)))
-valid = (
-    sys.version_info >= (3, 10)
-    and normalize(sys.prefix) == normalize(sys.argv[1])
-    and normalize(sys.executable) == normalize(sys.argv[2])
-)
-sys.stdout.write("__plugin_python_ok__" if valid else "")
-' "${prefix}" "${candidate}" 2>/dev/null)" || true
-    if [[ "${out%$'\r'}" == "__plugin_python_ok__" ]]; then
+    [[ -f "${candidate}" ]] || continue
+    out="$(conda run --no-capture-output -p "${prefix}" "${candidate}" \
+      "${CLAUDE_PLUGIN_ROOT}/bin/_conda_env_check.py" "${prefix}" "${candidate}" 2>&1)" || true
+    if [[ "${out}" == *__plugin_python_ok__* ]]; then
       _PW_CONDA_PREFIX="${prefix}"
       _PW_CONDA_PYTHON="${candidate}"
       return 0
     fi
+    printf 'WARN: conda environment validation failed: %s\n%s\n' "${candidate}" "${out}" >&2
   done
   return 1
 }
@@ -249,18 +262,9 @@ _pw_clear_requirements_cache() {
 # 成功時: <PLUGIN>_PYTHON (venv モード) または <PLUGIN>_CONDA_ENV (conda モード) を設定する。
 # 親シェルで直接呼び出すこと ($() 経由で呼ぶとサブシェルになり変数が伝搬しない)。
 _pw_resolve_python() {
-  local preset_python="${!_PW_PYTHON_VAR:-}" candidate base venv_root cmd found_any_base=false
+  local candidate base venv_root cmd found_any_base=false
 
   unset "${_PW_PYTHON_VAR}" "${_PW_CONDA_ENV_VAR}"
-
-  # 1. 既存 <PLUGIN>_PYTHON (env override or cache)
-  if [[ -n "${preset_python}" ]]; then
-    if _pw_validate_python "${preset_python}"; then
-      printf -v "${_PW_PYTHON_VAR}" '%s' "${preset_python}"
-      return 0
-    fi
-    printf "WARN: %s='%s' is not a valid Python 3.10+ interpreter; falling through\n" "${_PW_PYTHON_VAR}" "${preset_python}" >&2
-  fi
 
   if [[ -z "${CLAUDE_PLUGIN_DATA:-}" ]]; then
     cat >&2 <<'MSG'
@@ -272,7 +276,7 @@ MSG
   fi
   venv_root="${CLAUDE_PLUGIN_DATA}/venv"
 
-  # 2. 既存 plugin venv (§2.3 step 1)
+  # 3. 既存 plugin venv (§2.3 step 1)
   if candidate="$(_pw_locate_venv_python "${venv_root}")"; then
     if _pw_validate_python "${candidate}"; then
       printf -v "${_PW_PYTHON_VAR}" '%s' "${candidate}"
@@ -283,10 +287,11 @@ MSG
     return 1
   fi
 
-  # 3. 既存 plugin conda 環境 (§2.3 step 2)
+  # 4. 既存 plugin conda 環境 (§2.3 step 2)
   if command -v conda >/dev/null 2>&1; then
     if _pw_conda_env_exists "${_PW_CONDA_ENV_NAME}"; then
-      if _pw_validate_conda_env "${_PW_CONDA_ENV_NAME}"; then
+      if [[ "${_PW_REJECTED_CONDA_ENV}" != "${_PW_CONDA_ENV_NAME}" ]] \
+         && _pw_validate_conda_env "${_PW_CONDA_ENV_NAME}"; then
         printf -v "${_PW_CONDA_ENV_VAR}" '%s' "${_PW_CONDA_ENV_NAME}"
         return 0
       fi
@@ -296,9 +301,10 @@ MSG
     fi
   fi
 
-  # 4. 新規環境作成 (§2.4)
+  # 5. 新規環境作成 (§2.4)
+  #    作成が成功すれば return するため、各候補の後片付けは作成コマンドの成否によらず行う。
 
-  # 4a. pyenv → target version を install し venv 作成
+  # 5a. pyenv → target version を install し venv 作成
   if command -v pyenv >/dev/null 2>&1; then
     if base="$(_pw_pyenv_find_python)"; then
       found_any_base=true
@@ -311,13 +317,13 @@ MSG
             return 0
           fi
         fi
-        # 作成直後の venv が壊れている → 片付けて次候補へ
-        rm -r "${venv_root}" 2>/dev/null || true
       fi
+      # 作成に失敗した、または作成直後の venv が壊れている → 片付けて次候補へ
+      rm -rf "${venv_root}" 2>/dev/null || true
     fi
   fi
 
-  # 4b. conda → plugin 固有の conda 環境を作成
+  # 5b. conda → plugin 固有の conda 環境を作成
   if command -v conda >/dev/null 2>&1; then
     found_any_base=true
     rm -rf "${venv_root}" 2>/dev/null || true
@@ -327,12 +333,14 @@ MSG
         printf -v "${_PW_CONDA_ENV_VAR}" '%s' "${_PW_CONDA_ENV_NAME}"
         return 0
       fi
-      # 作成直後の conda 環境が壊れている → 片付けて次候補へ
+    fi
+    # 作成に失敗した、または作成直後の conda 環境が壊れている → 片付けて次候補へ
+    if _pw_conda_env_exists "${_PW_CONDA_ENV_NAME}"; then
       conda env remove -y -n "${_PW_CONDA_ENV_NAME}" >/dev/null 2>&1 || true
     fi
   fi
 
-  # 4c-d. PATH 上の python3 / python → venv 作成
+  # 5c-d. PATH 上の python3 / python → venv 作成
   #       python3 を先に試すのは macOS / 古い Linux で `python` が 2.x を指す環境に備えるため。
   for cmd in python3 python; do
     base="$(command -v "${cmd}" 2>/dev/null || true)"
@@ -347,8 +355,8 @@ MSG
             return 0
           fi
         fi
-        rm -r "${venv_root}" 2>/dev/null || true
       fi
+      rm -rf "${venv_root}" 2>/dev/null || true
     fi
   done
 
@@ -362,24 +370,13 @@ MSG
 
 # 選択済み interpreter の識別情報を取得する。
 _pw_get_interpreter_identity() {
-  local code out
-  code='import json, os, sys
-executable = os.path.normcase(os.path.realpath(os.path.abspath(sys.executable)))
-prefix = os.path.normcase(os.path.realpath(os.path.abspath(sys.prefix)))
-stat = os.stat(executable)
-identity = {
-    "executable": executable,
-    "prefix": prefix,
-    "stat": [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns],
-    "version": list(sys.version_info[:3]),
-}
-sys.stdout.write(json.dumps(identity, sort_keys=True, separators=(",", ":")))'
+  local script="${CLAUDE_PLUGIN_ROOT}/bin/_interpreter_identity.py" out
 
   if [[ -n "${!_PW_CONDA_ENV_VAR:-}" ]]; then
     [[ -n "${_PW_CONDA_PREFIX}" && -n "${_PW_CONDA_PYTHON}" ]] || return 1
-    out="$(conda run --no-capture-output -p "${_PW_CONDA_PREFIX}" "${_PW_CONDA_PYTHON}" -c "${code}" 2>/dev/null)" || return 1
+    out="$(conda run --no-capture-output -p "${_PW_CONDA_PREFIX}" "${_PW_CONDA_PYTHON}" "${script}" 2>/dev/null)" || return 1
   elif [[ -n "${!_PW_PYTHON_VAR:-}" ]]; then
-    out="$("${!_PW_PYTHON_VAR}" -c "${code}" 2>/dev/null)" || return 1
+    out="$("${!_PW_PYTHON_VAR}" "${script}" 2>/dev/null)" || return 1
   else
     return 1
   fi
@@ -414,17 +411,8 @@ _pw_install_requirements() {
       _pw_print_requirements_failed
       return 1
     }
-    pip_out="$(conda run --no-capture-output -p "${_PW_CONDA_PREFIX}" "${_PW_CONDA_PYTHON}" -c '
-import subprocess
-import sys
-
-result = subprocess.run(
-    [sys.executable, "-m", "pip", "install", "-r", sys.argv[1], "-q", "--disable-pip-version-check"],
-    stdout=subprocess.DEVNULL,
-)
-sys.stdout.write("__plugin_pip_ok__" if result.returncode == 0 else "")
-raise SystemExit(result.returncode)
-' "${req_file}")" || true
+    pip_out="$(conda run --no-capture-output -p "${_PW_CONDA_PREFIX}" "${_PW_CONDA_PYTHON}" \
+      "${CLAUDE_PLUGIN_ROOT}/bin/_pip_install.py" "${req_file}")" || true
     if [[ "${pip_out%$'\r'}" != "__plugin_pip_ok__" ]]; then
       _pw_print_requirements_failed
       return 1
@@ -449,20 +437,25 @@ raise SystemExit(result.returncode)
 
 # Fast paths: 既に確定済みの環境が valid なら再利用する。
 # 子プロセスへの export で連続呼び出しでは 1 回目以降 resolve が走らない。
-if [[ -n "${!_PW_CONDA_ENV_VAR:-}" ]] && command -v conda >/dev/null 2>&1 \
-   && _pw_validate_conda_env "${!_PW_CONDA_ENV_VAR}"; then
-  if ! _pw_install_requirements; then
-    exit 1
+if [[ -n "${!_PW_CONDA_ENV_VAR:-}" ]] && command -v conda >/dev/null 2>&1; then
+  if _pw_validate_conda_env "${!_PW_CONDA_ENV_VAR}"; then
+    if ! _pw_install_requirements; then
+      exit 1
+    fi
+    _pw_normalize_env_for_windows
+    exec conda run --no-capture-output -p "${_PW_CONDA_PREFIX}" "${_PW_CONDA_PYTHON}" "$@"
   fi
-  _pw_normalize_env_for_windows
-  exec conda run --no-capture-output -p "${_PW_CONDA_PREFIX}" "${_PW_CONDA_PYTHON}" "$@"
+  _PW_REJECTED_CONDA_ENV="${!_PW_CONDA_ENV_VAR}"
 fi
-if [[ -n "${!_PW_PYTHON_VAR:-}" ]] && _pw_validate_python "${!_PW_PYTHON_VAR}"; then
-  if ! _pw_install_requirements; then
-    exit 1
+if [[ -n "${!_PW_PYTHON_VAR:-}" ]]; then
+  if _pw_validate_python "${!_PW_PYTHON_VAR}" base; then
+    if ! _pw_install_requirements; then
+      exit 1
+    fi
+    _pw_normalize_env_for_windows
+    exec "${!_PW_PYTHON_VAR}" "$@"
   fi
-  _pw_normalize_env_for_windows
-  exec "${!_PW_PYTHON_VAR}" "$@"
+  printf "WARN: %s='%s' is not a valid Python 3.10+ interpreter; falling through\n" "${_PW_PYTHON_VAR}" "${!_PW_PYTHON_VAR}" >&2
 fi
 
 # Full resolution
