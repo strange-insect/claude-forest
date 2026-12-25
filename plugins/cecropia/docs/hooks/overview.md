@@ -98,7 +98,7 @@ subagent 起動時に発火し、`CLAUDE_PLUGIN_ROOT` と `CLAUDE_PLUGIN_DATA` �
 
 ## SubagentStop / PostToolUse / SessionEnd（stop-task-runs）
 
-`claude-task` の subagent が終了した時点（SubagentStop）、TaskStop ツールで subagent を停止した直後（PostToolUse）、セッションが終了した時点（SessionEnd）に発火する。run に記録された呼び出し元の ID と、入力の次の値を照合し、一致する run のうち実行中のものの supervisor に作業の中断を要求する。
+`claude-task` の subagent が終了した時点（SubagentStop）、TaskStop ツールで subagent を停止した直後（PostToolUse）、セッションが終了した時点（SessionEnd）に発火する。run に記録された呼び出し元の ID と、入力の次の値を照合し、一致する run のうち実行中のものの supervisor に作業の中断を要求する。このプラグインの run が 1 つも無い場合は、Python を起動せずに終了する。
 
 - SubagentStop: `agent_id` と、呼び出し元の subagent の ID を照合する
 - PostToolUse（TaskStop）: `tool_response.task_id` と、呼び出し元の subagent の ID を照合する
