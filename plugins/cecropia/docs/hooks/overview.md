@@ -33,6 +33,7 @@ SessionStart の発火（`startup` / `resume` / `clear` / `compact`）ごとに 
     - `PATH` 以外の変数は適用前の値に戻し、適用前に未定義だった変数は未定義に戻す
     - `PATH` は適用で追加された要素だけを取り除き、それ以外の要素（Git Bash が追加する `/usr/bin` など）は残す。要素は末尾の区切り文字の有無を無視して比べ、Windows では大文字小文字の違いも無視する
     - `TERM` は取り消さない。Windows の direnv は `.envrc` を MSYS の bash で評価し、MSYS は `TERM` が未設定なら自ら設定するため、PowerShell などから適用すると `.envrc` に無い `TERM` が適用分として記録される
+    - Windows では大文字小文字だけが異なる変数名（`Path` と `PATH` など）を同じ変数として扱う。MSYS の bash が変数名の表記を変え、direnv が表記の異なる名前を別の変数として記録するためである。手順 2 の評価結果も同様に扱う
 2. `DIRENV_*` を外した環境で `direnv export json` を実行し、`.envrc` を評価する
 3. 評価後の環境とフックの環境で値が異なる変数を書き出す
 
@@ -44,11 +45,14 @@ SessionStart の発火（`startup` / `resume` / `clear` / `compact`）ごとに 
 
 | 対象 | 書き出す内容 |
 |---|---|
-| 評価後に値が変わった環境変数 | `export NAME=<値>` |
+| 評価後に値が変わった環境変数（`PATH` 以外） | `export NAME=<値>` |
+| `PATH` に追加された要素 | `export PATH=<先頭に追加された要素>:"$PATH":<末尾に追加された要素>`（追加が無い側は省略する） |
 | 評価後に未定義になった環境変数 | `unset NAME` |
 | `DIRENV_*` | 書き出さない（ディレクトリ移動時に環境を切り替えるための direnv の内部変数で、Bash ツールでは使わない） |
 
-Windows（Git Bash）では、Windows 形式の `PATH` を `cygpath -u -p` で Git Bash の形式に変換して書き出す。
+Bash ツールは書き出した内容をコマンドラインに含めて実行し、Windows ではその長さに上限があるため、`PATH` は追加された要素だけを書き出す。要素の削除や並べ替えを含み、追加だけでは表せない場合は `PATH` 全体を書き出す。
+
+Windows（Git Bash）では、書き出す要素を `cygpath -u -p` で Git Bash の形式に変換して書き出す。
 
 ### 安全性
 
@@ -94,7 +98,7 @@ subagent 起動時に発火し、`CLAUDE_PLUGIN_ROOT` と `CLAUDE_PLUGIN_DATA` �
 
 ## SubagentStop / PostToolUse / SessionEnd（stop-task-runs）
 
-`claude-task` の subagent が終了した時点（SubagentStop）、TaskStop ツールで subagent を停止した直後（PostToolUse）、セッションが終了した時点（SessionEnd）に発火する。run に記録された呼び出し元の ID と、入力の次の値を照合し、一致する run のうち実行中のものの supervisor に作業の中断を要求する。
+`claude-task` の subagent が終了した時点（SubagentStop）、TaskStop ツールで subagent を停止した直後（PostToolUse）、セッションが終了した時点（SessionEnd）に発火する。run に記録された呼び出し元の ID と、入力の次の値を照合し、一致する run のうち実行中のものの supervisor に作業の中断を要求する。このプラグインの run が 1 つも無い場合は、Python を起動せずに終了する。
 
 - SubagentStop: `agent_id` と、呼び出し元の subagent の ID を照合する
 - PostToolUse（TaskStop）: `tool_response.task_id` と、呼び出し元の subagent の ID を照合する
