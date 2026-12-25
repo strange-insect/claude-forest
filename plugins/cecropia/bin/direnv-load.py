@@ -9,7 +9,8 @@ CLAUDE_ENV_FILE に書き出す。書き出した内容は目印の行で囲み�
     1. 起動元のシェルで direnv を適用済みの場合（DIRENV_DIFF がある場合）、
        その適用分をこのプロセスの環境から取り消す
     2. DIRENV_* を外した環境で `direnv export json` を実行し、.envrc を評価する
-    3. 評価後の環境とこのプロセスの環境で値が異なる変数を書き出す
+    3. 評価後の環境とこのプロセスの環境で値が異なる変数を書き出す。PATH は、追加だけで表せる場合は
+       追加された要素だけを書き出す
 
 呼び出し（hooks/direnv-load.sh が python-wrapper.sh 経由で起動する）:
     direnv-load.py
@@ -65,6 +66,21 @@ def canon(name: str) -> str:
     return name.upper() if IS_WINDOWS else name
 
 
+def merge_name_variants(values: dict[str, str | None]) -> dict[str, tuple[str, str | None]]:
+    """canon() が同じになる変数を 1 つにまとめ、canon() 済みの変数名をキーとする (変数名, 値) を返す。
+
+    Windows の direnv は .envrc を MSYS の bash で評価し、MSYS は `Path` を `PATH`、`SystemRoot` を
+    `SYSTEMROOT` のように変数名の表記を変える。direnv は表記の異なる名前を別の変数として扱うため、
+    同じ変数が、値を持つ名前と未定義（None）の名前の両方で現れることがある。その場合は値を持つ方を使う。
+    """
+    merged: dict[str, tuple[str, str | None]] = {}
+    for name, value in values.items():
+        key = canon(name)
+        if value is not None or key not in merged:
+            merged[key] = (name, value)
+    return merged
+
+
 def path_entry_key(entry: str) -> str:
     """PATH の要素を比較用の形にする。
 
@@ -76,9 +92,14 @@ def path_entry_key(entry: str) -> str:
     return os.path.normcase(entry.rstrip(separators) or entry)
 
 
-def path_entry_keys(value: str) -> set[str]:
-    """PATH の値を、空の要素を除いた比較用の要素の集合にする。"""
-    return {path_entry_key(e) for e in value.split(os.pathsep) if e}
+def path_entries(value: str) -> list[str]:
+    """PATH の値を、空の要素を除いた要素のリストにする。"""
+    return [e for e in value.split(os.pathsep) if e]
+
+
+def path_entry_keys(value: str) -> list[str]:
+    """PATH の値を、空の要素を除いた比較用の要素のリストにする。"""
+    return [path_entry_key(e) for e in path_entries(value)]
 
 
 def decode_diff(raw: str) -> tuple[dict[str, str], dict[str, str]]:
@@ -106,15 +127,19 @@ def revert_applied(env: dict[str, str], prev: dict[str, str], nxt: dict[str, str
         prev: DIRENV_DIFF の適用前の値
         nxt: DIRENV_DIFF の適用後の値
     """
+    before = merge_name_variants(prev)
+    after = merge_name_variants(nxt)
     reverted: dict[str, str | None] = {}
-    for name in set(prev) | set(nxt):
-        if name.startswith(DIRENV_PREFIX) or canon(name) in REVERT_EXCLUDED_VARS:
+    for key, (name, _) in (after | before).items():
+        if name.startswith(DIRENV_PREFIX) or key in REVERT_EXCLUDED_VARS:
             continue
-        if canon(name) != canon("PATH"):
-            reverted[name] = prev.get(name)
+        _, previous = before.get(key, (name, None))
+        if key != canon("PATH"):
+            reverted[name] = previous
             continue
-        added = path_entry_keys(nxt.get(name, "")) - path_entry_keys(prev.get(name, ""))
-        current = env.get(canon(name), "").split(os.pathsep)
+        _, applied = after.get(key, (name, None))
+        added = set(path_entry_keys(applied or "")) - set(path_entry_keys(previous or ""))
+        current = env.get(key, "").split(os.pathsep)
         reverted[name] = os.pathsep.join(e for e in current if path_entry_key(e) not in added)
     return reverted
 
@@ -131,12 +156,61 @@ def to_git_bash_path(value: str) -> str:
     return result.stdout.rstrip("\n")
 
 
-def render(changes: dict[str, tuple[str, str | None]], original: dict[str, str]) -> str:
+def split_path_additions(value: str, base: str, original: str) -> tuple[list[str], list[str]] | None:
+    """評価後の PATH を、Bash ツールの PATH の前後に加える要素に分ける。
+
+    Args:
+        value: 評価後の PATH
+        base: .envrc を評価する前の PATH（起動元での適用分を取り消した値）
+        original: このプロセスの PATH
+
+    Returns:
+        (先頭に加える要素, 末尾に加える要素)。要素の削除や並べ替えを含み、追加だけでは表せない場合は None
+    """
+    entries, keys, base_keys = path_entries(value), path_entry_keys(value), path_entry_keys(base)
+    original_keys = path_entry_keys(original)
+    size = len(base_keys)
+    for start in range(len(keys) - size + 1):
+        end = start + size
+        if keys[start:end] != base_keys:
+            continue
+        # 重複した要素は最初の位置だけが検索順序に影響するため、重複を除いて比べる。
+        result = keys[:start] + original_keys + keys[end:]
+        if list(dict.fromkeys(result)) == list(dict.fromkeys(keys)):
+            return entries[:start], entries[end:]
+    return None
+
+
+def render_path(value: str, base: str, original: str) -> str | None:
+    """評価後の PATH を設定する文を返す。追加された要素が無い場合は None。
+
+    追加された要素だけを `$PATH` の前後に加える。Bash ツールはこの文をコマンドラインに含めて実行し、
+    Windows ではその長さに上限があるため、PATH 全体は追加だけで表せない場合に限り書き出す。
+
+    Args:
+        value: 評価後の PATH
+        base: .envrc を評価する前の PATH（起動元での適用分を取り消した値）
+        original: このプロセスの PATH
+    """
+    def quote(path: str) -> str:
+        return shlex.quote(to_git_bash_path(path) if IS_WINDOWS else path)
+
+    additions = split_path_additions(value, base, original)
+    if additions is None:
+        return f"export PATH={quote(value)}"
+    front, back = (quote(os.pathsep.join(entries)) if entries else "" for entries in additions)
+    if not front and not back:
+        return None
+    return "export PATH=" + ":".join(part for part in (front, '"$PATH"', back) if part)
+
+
+def render(changes: dict[str, tuple[str, str | None]], original: dict[str, str], base_path: str) -> str:
     """値が変わった変数を、シェルとして source できる文に変換する。
 
     Args:
         changes: canon() 済みの変数名をキーとする (変数名, 評価後の値。未定義なら None)
         original: このプロセスの環境変数（キーは canon() 済み）
+        base_path: .envrc を評価する前の PATH（起動元での適用分を取り消した値）
     """
     lines = []
     for key, (name, value) in changes.items():
@@ -145,8 +219,11 @@ def render(changes: dict[str, tuple[str, str | None]], original: dict[str, str])
         if value is None:
             lines.append(f"unset {name}")
             continue
-        if IS_WINDOWS and key == canon("PATH"):
-            value = to_git_bash_path(value)
+        if key == canon("PATH"):
+            line = render_path(value, base_path, original[key])
+            if line is not None:
+                lines.append(line)
+            continue
         lines.append(f"export {name}={shlex.quote(value)}")
     return "".join(line + "\n" for line in lines)
 
@@ -216,6 +293,7 @@ def main() -> int:
 
     for key in [k for k in env if k.startswith(DIRENV_PREFIX)]:
         del env[key]
+    base_path = env[canon("PATH")]
 
     # 未 allow の .envrc がある場合、direnv は非 0 で終了する（明示的に deny 済みの場合は 0）。
     result = subprocess.run(  # noqa: S603
@@ -235,11 +313,11 @@ def main() -> int:
         return 0
 
     exported = json.loads(result.stdout) if result.stdout.strip() else {}
-    for name, value in exported.items():
+    for name, value in merge_name_variants(exported).values():
         if not name.startswith(DIRENV_PREFIX):
             apply(name, value)
 
-    write_block(env_file, render(changes, original))
+    write_block(env_file, render(changes, original, base_path))
     return 0
 
 
