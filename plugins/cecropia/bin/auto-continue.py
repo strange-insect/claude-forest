@@ -11,7 +11,6 @@ stdout: {"decision":"block","reason":"..."} (続行させる場合のみ)
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import sys
 from collections import deque
@@ -29,6 +28,7 @@ CONTINUE_REASON = """その停止や指示待ちが本当に必要かを確認�
 不明点、未確認の事項、漏れの疑いが残っている場合は、調査の指示を待たずに自分で調査し、解消してください。
 自分が指示に反して加えた変更や、指示されていないのに加えた変更は、戻すかどうかを尋ねずに、指示どおりの状態に直してください。
 依頼された作業が残っている場合は、説明や報告で終わらせず、完了するまで進めてください。
+依頼された作業に不備が残っている場合、その修正は依頼された作業に含まれます。「直すなら」「直す場合の方針」のように不必要な指示を求めず依頼された作業を完遂してください。
 ただし、ユーザが中断や待機を指示している場合は、変更を戻す作業も含めて何も行わず、停止してください。
 
 停止してよいのは、次の場合だけです。
@@ -58,6 +58,7 @@ JUDGE_PROMPT = """以下の <conversation> は、ユーザと AI コーディン
 
 - ユーザが依頼した作業と、エージェントの提案のうちユーザが承認した作業を、依頼の範囲とします。承認されていない提案は含みません。
 - ユーザが作業の誤りや不足を指摘した場合や、停止したことを非難した場合は、その修正や作業の続行を依頼しているものとみなします。疑問の形をとる指摘も同じです。ただし、依頼していない作業をしたことへの指摘は、追加の作業の依頼とみなしません。
+- エージェントが作成または変更したものに不備が見つかった場合、その修正は元の依頼に含まれます。ユーザの指摘や質問、調査やテストの指示をきっかけに見つかった場合も同じです。
 - ユーザの指示が互いに食い違う場合は、後の指示を優先します。
 
 ## 判定の手順
@@ -69,12 +70,18 @@ JUDGE_PROMPT = """以下の <conversation> は、ユーザと AI コーディン
 3. 依頼された作業や調査について、不明点、原因、漏れの疑いを残したまま、調査や確認の指示を待っている。「必要であれば調べます」「調査する場合は指示してください」のような発話も該当する → continue
 4. 最後の発話で、実行中の処理、subagent、外部の結果、ユーザによる機器や画面の操作を待っていると述べている。ユーザの指示、承認、返答を待っている場合は該当しない → stop
 5. 計画を求められ、計画を提示して承認を待っている。作業の指示と同時に計画を求められた場合も、その作業は計画への承認を待つ必要があるため該当する。計画の対象とは別に依頼された作業が未完了の場合は該当しない → stop
-6. レビューを求められ、その結果をすべて提示している。指摘の修正や結果の記録など、レビューのほかに依頼された作業が未完了の場合は該当しない → stop
-7. 「これから〇〇します」「次に〇〇を進めます」のように、これから行う作業を宣言しただけで停止している。元の依頼が会話に含まれていない場合も該当する → continue
-8. 依頼の範囲に、未完了の作業がない。範囲外の作業の提案、質問、許可の確認が添えられていても該当する → stop
-9. 未完了の作業を進めるために、ユーザにしか決められないこと（方針や仕様の変更、好み、ユーザの環境への影響など）の判断を待っており、判断に必要な調査は済んでいる → stop
-10. 未完了の作業について原因を調査したうえで、エージェントだけでは解決できない理由を報告している → stop
-11. 上記のいずれにも当てはまらない → continue
+6. エージェントが作成または変更したものに、誤り、漏れ、要件との食い違いがあるとエージェント自身が認めているのに、修正しないまま、報告、原因の説明、修正の方針だけで停止している。「直すなら」「直す場合の方針」「進めてよければ」のように、修正を仮定や提案として述べている場合も該当する。「調査して」「確認して」という指示だけでは、修正しない理由にならない。次の場合は該当しない → continue
+   - ユーザが「調査だけ」「まだ直すな」のように、修正しないことを明示している
+   - 不備を修正し終えており、残っているのは任意の改善の提案だけである
+   - 他人が作成したもののレビューや調査である
+   - 質問への回答や仕様の説明であり、不備は見つかっていない。変更方法を補足として添えている場合も含む
+   - 仕様や方針がどこにも示されておらず、ユーザが決めなければ修正の内容が定まらない。元の依頼、既存の仕様、移植元などから決まる場合は、定まっているものとみなす
+7. レビューを求められ、その結果をすべて提示している。指摘の修正や結果の記録など、レビューのほかに依頼された作業が未完了の場合は該当しない → stop
+8. 「これから〇〇します」「次に〇〇を進めます」のように、これから行う作業を宣言しただけで停止している。元の依頼が会話に含まれていない場合も該当する → continue
+9. 依頼の範囲に、未完了の作業がない。範囲外の作業の提案、質問、許可の確認が添えられていても該当する → stop
+10. 未完了の作業を進めるために、ユーザにしか決められないこと（方針や仕様の変更、好み、ユーザの環境への影響など）の判断を待っており、判断に必要な調査は済んでいる → stop
+11. 未完了の作業について原因を調査したうえで、エージェントだけでは解決できない理由を報告している → stop
+12. 上記のいずれにも当てはまらない → continue
 
 ## 未完了の作業
 
@@ -89,7 +96,7 @@ JUDGE_PROMPT = """以下の <conversation> は、ユーザと AI コーディン
 - 途中で受けた質問への回答や後始末を終えたが、中断していた元の作業に戻っていない
 
 次の場合は、未完了の作業とみなしません。
-- 求められた調査やレビューの結果に含まれる指摘や誤りを、修正していない。修正も依頼されている場合を除く
+- 求められた調査やレビューの結果に含まれる指摘や誤りを、修正していない。修正も依頼されている場合と、手順 6 に当てはまる場合を除く
 - 依頼されていないコミット、プッシュ、再レビュー、後片付けを行っていない
 - 依頼の範囲外の課題や、範囲外の改善の余地を報告している
 - 質問に回答した、または設計や対応方針を議論しており、作業の指示をまだ受けていない
@@ -98,17 +105,6 @@ JUDGE_PROMPT = """以下の <conversation> は、ユーザと AI コーディン
 
 出力は continue または stop のどちらか一語のみとし、他の文字を一切含めないでください。
 """
-
-# task-notification が伝える tool-use-id を取り出す。バックグラウンド実行の完了はこの通知でのみ伝えられる。
-# 通知は completed / failed / stopped / killed のいずれでも届くため、status は見ない。
-# 通知本文には subagent の返却テキストが含まれ、そこに tool-use-id が引用されている場合がある。
-# 対象の tool-use-id は返却テキストより前に位置するため、通知の開始以降で最初の 1 件を取る。
-_NOTIFIED_TOOL_USE_ID = re.compile(
-    r"<task-notification>.*?<tool-use-id>([^<]+)</tool-use-id>", re.DOTALL
-)
-
-# 非同期起動した subagent の tool_result が持つ toolUseResult.status の値。
-_ASYNC_LAUNCHED = "async_launched"
 
 # ユーザが処理を中断したときに記録される本文の先頭。
 _INTERRUPTED_PREFIX = "[Request interrupted"
@@ -131,76 +127,13 @@ def iter_records(transcript: Path) -> Iterator[dict]:
             yield record
 
 
-def notified_tool_use_id(text: str) -> str:
-    """task-notification が完了を伝える tool-use-id を返す。通知でなければ空文字を返す。"""
-    match = _NOTIFIED_TOOL_USE_ID.search(text)
-    return match.group(1) if match else ""
-
-
 def has_running_background_task(payload: dict) -> bool:
     """payload が伝えるバックグラウンドタスクがあるか判定する。
 
-    background_tasks には実行中のタスクだけが列挙される。
+    background_tasks には、subagent を含む実行中のタスクだけが列挙される。
     """
     tasks = payload.get("background_tasks")
     return isinstance(tasks, list) and bool(tasks)
-
-
-def has_pending_subagent(records: Iterator[dict]) -> bool:
-    """実行中の subagent があるか判定する。
-
-    非同期起動した subagent の tool_result は起動の応答として即座に返るため、
-    完了は task-notification で伝えられる。停止済みの subagent は SendMessage で
-    再開されるため、起動・再開・完了は時系列の状態遷移として扱う。
-    """
-    agents: set[str] = set()
-    pending: set[str] = set()
-
-    for record in records:
-        if record.get("type") == "attachment":
-            attachment = record.get("attachment") or {}
-            if attachment.get("commandMode") == "task-notification":
-                pending.discard(notified_tool_use_id(attachment.get("prompt") or ""))
-            continue
-
-        content = (record.get("message") or {}).get("content")
-
-        # 通知の多くは user メッセージの本文そのものとして届く。
-        # ユーザが会話中に引用した通知と区別するため origin.kind を確認する。
-        if isinstance(content, str):
-            if (record.get("origin") or {}).get("kind") == "task-notification":
-                pending.discard(notified_tool_use_id(content))
-            continue
-
-        if not isinstance(content, list):
-            continue
-
-        if record.get("type") == "assistant" and not record.get("isSidechain"):
-            for block in content:
-                if block.get("type") == "tool_use" and block.get("name") == "Agent":
-                    agents.add(block["id"])
-            continue
-
-        tool_use_result = record.get("toolUseResult")
-        if not isinstance(tool_use_result, dict):
-            continue
-
-        for block in content:
-            if block.get("type") != "tool_result":
-                continue
-            tool_use_id = block.get("tool_use_id")
-
-            if tool_use_id in agents and tool_use_result.get("status") == _ASYNC_LAUNCHED:
-                pending.add(tool_use_id)
-
-            # SendMessage は停止済みの subagent をバックグラウンドで再開させ、
-            # 再開した場合にかぎり resumedAgentId を返す。
-            # 再開後の task-notification は、再開元の Agent ではなく
-            # この SendMessage の tool-use-id で完了を伝える。
-            elif tool_use_result.get("resumedAgentId"):
-                pending.add(tool_use_id)
-
-    return bool(pending)
 
 
 def content_text(content: object) -> str:
@@ -390,9 +323,6 @@ def main() -> int:
         return 0
 
     if has_running_background_task(payload):
-        return 0
-
-    if has_pending_subagent(iter_records(transcript)):
         return 0
 
     message = payload.get("last_assistant_message") or ""

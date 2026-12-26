@@ -118,7 +118,7 @@ subagent 起動時に発火し、`CLAUDE_PLUGIN_ROOT` と `CLAUDE_PLUGIN_DATA` �
 
 | 停止 | 扱いの方針 | 代表例 |
 |---|---|---|
-| 自分で進められる作業を残した停止 | 続行させる | 未対応・未確認・原因不明の事項を残した報告、作業の宣言だけの発話 |
+| 自分で進められる作業を残した停止 | 続行させる | 未対応・未確認・原因不明の事項を残した報告、作業の宣言だけの発話、自分の成果物の不備を修正せずに「直すなら」と方針だけを示す報告 |
 | 不要な指示待ち | 続行させる | 調べれば分かることについて調査の指示を待つ、指示に反して、または指示なしに加えた変更を戻すかどうか尋ねる |
 | 完了後の停止 | 許可する | 依頼された作業の完了報告、求められた計画・調査・レビューの結果報告 |
 | ユーザや外部の結果が必要な停止 | 許可する | 方針の変更についての承認待ち、実行中の処理の結果待ち |
@@ -131,10 +131,9 @@ subagent 起動時に発火し、`CLAUDE_PLUGIN_ROOT` と `CLAUDE_PLUGIN_DATA` �
 |---|---|
 | 1 | `stop_hook_active` が真で、最後の block の後にエージェントがツールを使用していなければ何もしない |
 | 2 | 実行中のバックグラウンドタスクがあれば何もしない |
-| 3 | 実行中の subagent があれば何もしない |
-| 4 | transcript からユーザの入力を取得できなければ何もしない |
-| 5 | 直近の会話を Haiku に渡し、`continue` / `stop` を判定させる |
-| 6 | `continue` を含み、かつ `stop` を含まない場合のみ block を返す |
+| 3 | transcript からユーザの入力を取得できなければ何もしない |
+| 4 | 直近の会話を Haiku に渡し、`continue` / `stop` を判定させる |
+| 5 | `continue` を含み、かつ `stop` を含まない場合のみ block を返す |
 
 block 時は、次の形式で出力する。`reason` は固定の文言で、`bin/auto-continue.py` の `CONTINUE_REASON` に定義する。
 
@@ -158,32 +157,18 @@ transcript から直近 3 ターンの会話を抽出する。ターンは、ユ
 
 エージェントの発話は、上記の各事象の直前のものと、最後の発話を含める。ユーザの入力の直前の発話は、その入力と同じターンに含める。最後の発話は payload の `last_assistant_message` から取得する。
 
+transcript のうち JSON として解釈できない行（NUL バイトのみの行、途中で途切れた行など）は読み飛ばす。
+
 ### バックグラウンドタスクの検出
 
-payload の `background_tasks` が空かどうかで判定する。この配列には実行中のタスクだけが列挙される。
+payload の `background_tasks` が空かどうかで判定する。この配列には実行中のタスクだけが列挙される。subagent は、起動したものも `SendMessage` で再開したものも含まれる。
 
 ```json
 [{"id": "bs3ojygq9", "type": "shell", "status": "running",
-  "description": "sleep 120", "command": "sleep 120"}]
+  "description": "sleep 120", "command": "sleep 120"},
+ {"id": "a826a6e05264d2fa2", "type": "subagent", "status": "running",
+  "description": "sleep 25", "agent_type": "general-purpose"}]
 ```
-
-### subagent の検出
-
-subagent は `background_tasks` に現れないため、transcript から判定する。対象は、非同期に起動して実行中のものと、`SendMessage` によって再開されて実行中のものである。
-
-| 事象 | transcript 上の記録 |
-|---|---|
-| 起動 | `Agent` の `tool_use` に対し、`toolUseResult.status` が `async_launched` の `tool_result` が返る |
-| 完了 | `<tool-use-id>` を含む task-notification が届く |
-| 再開 | `SendMessage` の結果に `toolUseResult.resumedAgentId` が返る。以降の完了通知は、その `SendMessage` の tool-use-id で届く |
-
-`toolUseResult` は `tool_result` ブロックではなく、それを含む transcript レコードのトップレベルに位置する。
-
-task-notification は `user` メッセージの本文文字列、または attachment として記録される。通知は `completed` / `failed` / `stopped` / `killed` のいずれの結果でも届くため、`status` は判定に用いない。
-
-停止した subagent は `SendMessage` によって再開されるため、起動・再開・完了は時系列の状態遷移として処理する。
-
-transcript のうち JSON として解釈できない行（NUL バイトのみの行、途中で途切れた行など）は読み飛ばす。
 
 ### 判定の委譲
 
