@@ -11,7 +11,6 @@ stdout: {"decision":"block","reason":"..."} (続行させる場合のみ)
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import sys
 from collections import deque
@@ -99,17 +98,6 @@ JUDGE_PROMPT = """以下の <conversation> は、ユーザと AI コーディン
 出力は continue または stop のどちらか一語のみとし、他の文字を一切含めないでください。
 """
 
-# task-notification が伝える tool-use-id を取り出す。バックグラウンド実行の完了はこの通知でのみ伝えられる。
-# 通知は completed / failed / stopped / killed のいずれでも届くため、status は見ない。
-# 通知本文には subagent の返却テキストが含まれ、そこに tool-use-id が引用されている場合がある。
-# 対象の tool-use-id は返却テキストより前に位置するため、通知の開始以降で最初の 1 件を取る。
-_NOTIFIED_TOOL_USE_ID = re.compile(
-    r"<task-notification>.*?<tool-use-id>([^<]+)</tool-use-id>", re.DOTALL
-)
-
-# 非同期起動した subagent の tool_result が持つ toolUseResult.status の値。
-_ASYNC_LAUNCHED = "async_launched"
-
 # ユーザが処理を中断したときに記録される本文の先頭。
 _INTERRUPTED_PREFIX = "[Request interrupted"
 
@@ -131,76 +119,13 @@ def iter_records(transcript: Path) -> Iterator[dict]:
             yield record
 
 
-def notified_tool_use_id(text: str) -> str:
-    """task-notification が完了を伝える tool-use-id を返す。通知でなければ空文字を返す。"""
-    match = _NOTIFIED_TOOL_USE_ID.search(text)
-    return match.group(1) if match else ""
-
-
 def has_running_background_task(payload: dict) -> bool:
     """payload が伝えるバックグラウンドタスクがあるか判定する。
 
-    background_tasks には実行中のタスクだけが列挙される。
+    background_tasks には、subagent を含む実行中のタスクだけが列挙される。
     """
     tasks = payload.get("background_tasks")
     return isinstance(tasks, list) and bool(tasks)
-
-
-def has_pending_subagent(records: Iterator[dict]) -> bool:
-    """実行中の subagent があるか判定する。
-
-    非同期起動した subagent の tool_result は起動の応答として即座に返るため、
-    完了は task-notification で伝えられる。停止済みの subagent は SendMessage で
-    再開されるため、起動・再開・完了は時系列の状態遷移として扱う。
-    """
-    agents: set[str] = set()
-    pending: set[str] = set()
-
-    for record in records:
-        if record.get("type") == "attachment":
-            attachment = record.get("attachment") or {}
-            if attachment.get("commandMode") == "task-notification":
-                pending.discard(notified_tool_use_id(attachment.get("prompt") or ""))
-            continue
-
-        content = (record.get("message") or {}).get("content")
-
-        # 通知の多くは user メッセージの本文そのものとして届く。
-        # ユーザが会話中に引用した通知と区別するため origin.kind を確認する。
-        if isinstance(content, str):
-            if (record.get("origin") or {}).get("kind") == "task-notification":
-                pending.discard(notified_tool_use_id(content))
-            continue
-
-        if not isinstance(content, list):
-            continue
-
-        if record.get("type") == "assistant" and not record.get("isSidechain"):
-            for block in content:
-                if block.get("type") == "tool_use" and block.get("name") == "Agent":
-                    agents.add(block["id"])
-            continue
-
-        tool_use_result = record.get("toolUseResult")
-        if not isinstance(tool_use_result, dict):
-            continue
-
-        for block in content:
-            if block.get("type") != "tool_result":
-                continue
-            tool_use_id = block.get("tool_use_id")
-
-            if tool_use_id in agents and tool_use_result.get("status") == _ASYNC_LAUNCHED:
-                pending.add(tool_use_id)
-
-            # SendMessage は停止済みの subagent をバックグラウンドで再開させ、
-            # 再開した場合にかぎり resumedAgentId を返す。
-            # 再開後の task-notification は、再開元の Agent ではなく
-            # この SendMessage の tool-use-id で完了を伝える。
-            elif tool_use_result.get("resumedAgentId"):
-                pending.add(tool_use_id)
-
-    return bool(pending)
 
 
 def content_text(content: object) -> str:
@@ -390,9 +315,6 @@ def main() -> int:
         return 0
 
     if has_running_background_task(payload):
-        return 0
-
-    if has_pending_subagent(iter_records(transcript)):
         return 0
 
     message = payload.get("last_assistant_message") or ""
