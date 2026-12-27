@@ -6,15 +6,20 @@
 
 stdin : Claude Code が渡す Stop フックの payload JSON
 stdout: {"decision":"block","reason":"..."} (続行させる場合のみ)
+
+判定の内容は ${CLAUDE_PLUGIN_DATA}/auto-continue/<YYYY-MM-DD>.jsonl に記録する。
 """
 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from collections import deque
 from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agents"))
@@ -108,14 +113,35 @@ JUDGE_PROMPT = """以下の <conversation> は、ユーザと AI コーディン
 
 ユーザにしか決められないかどうかは、想定されるユーザの返答から判断してください。返答が「続けろ」「やれ」「調べろ」「直せ」などに限られる場合や、これまでの指示や作業の目的から選ぶべきものが決まる場合は、ユーザにしか決められないことではありません。
 
-出力は continue または stop のどちらか一語のみとし、他の文字を一切含めないでください。
+次の 3 行だけを出力してください。他の文字を一切含めないでください。
+1 行目: 判定を確定した手順の番号
+2 行目: その手順に当てはまると判断した理由。根拠にした発話を示し、100 字程度で書く
+3 行目: continue または stop のどちらか一語
 """
+
+# 判定の記録を保持する日数。
+LOG_RETENTION_DAYS = 30
 
 # ユーザが処理を中断したときに記録される本文の先頭。
 _INTERRUPTED_PREFIX = "[Request interrupted"
 
 # Stop フックによる block の reason がエージェントに伝えられたときに記録される本文の先頭。
 _STOP_HOOK_FEEDBACK_PREFIX = "Stop hook feedback:"
+
+
+@dataclass(frozen=True)
+class Judgement:
+    """判定の結果。
+
+    Attributes:
+        verdict: continue または stop。判定役の出力を解釈できない場合は空文字。
+        step: 判定を確定した手順の番号。判定役の出力を解釈できない場合は空文字。
+        reason: 判定の理由。判定役の出力を解釈できない場合は出力の全文。
+    """
+
+    verdict: str
+    step: str
+    reason: str
 
 
 def iter_records(transcript: Path) -> Iterator[dict]:
@@ -292,11 +318,20 @@ def recent_conversation(records: Iterator[dict], last_message: str) -> str:
     )
 
 
-def judge(conversation: str) -> str:
-    """Haiku に continue / stop を判定させ、その出力を返す。"""
+def parse_judgement(output: str) -> Judgement:
+    """判定役の出力（手順の番号、理由、判定の 3 行）を解釈する。"""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    verdict = lines[-1].lower() if len(lines) >= 3 else ""
+    if verdict not in ("continue", "stop"):
+        return Judgement(verdict="", step="", reason=output.strip())
+    return Judgement(verdict=verdict, step=lines[0], reason="\n".join(lines[1:-1]))
+
+
+def judge(conversation: str) -> Judgement:
+    """Haiku に continue / stop を判定させ、その結果を返す。"""
     claude_path, use_shell = common.resolve_command("claude")
     if claude_path == "claude":
-        return ""
+        return Judgement(verdict="", step="", reason="claude コマンドが見つかりません")
 
     # --safe-mode で子プロセス側のプラグインとフックを無効化し、このフック自身の再帰を防ぐ
     proc = subprocess.run(
@@ -314,7 +349,37 @@ def judge(conversation: str) -> str:
         check=False,
         shell=use_shell,
     )
-    return proc.stdout.decode("utf-8", errors="replace").lower()
+    return parse_judgement(proc.stdout.decode("utf-8", errors="replace"))
+
+
+def plugin_version() -> str:
+    """plugin.json に記載されたプラグインのバージョンを返す。"""
+    manifest = Path(__file__).resolve().parent.parent / ".claude-plugin" / "plugin.json"
+    return json.loads(manifest.read_text(encoding="utf-8"))["version"]
+
+
+def save_judgement(session_id: str, conversation: str, judgement: Judgement) -> None:
+    """判定の内容を当日の記録に追記し、LOG_RETENTION_DAYS 日より古い記録を削除する。"""
+    log_dir = Path(os.environ["CLAUDE_PLUGIN_DATA"]) / "auto-continue"
+    log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    now = datetime.now().astimezone()
+    entry = {
+        "timestamp": now.isoformat(timespec="seconds"),
+        "session_id": session_id,
+        "plugin_version": plugin_version(),
+        "verdict": judgement.verdict,
+        "step": judgement.step,
+        "reason": judgement.reason,
+        "conversation": conversation,
+    }
+    with (log_dir / f"{now:%Y-%m-%d}.jsonl").open("a", encoding="utf-8") as fp:
+        fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    oldest = f"{now - timedelta(days=LOG_RETENTION_DAYS):%Y-%m-%d}"
+    for path in log_dir.glob("*.jsonl"):
+        if path.stem < oldest:
+            path.unlink(missing_ok=True)
 
 
 def main() -> int:
@@ -339,10 +404,15 @@ def main() -> int:
     if not conversation:
         return 0
 
-    verdict = judge(conversation)
+    judgement = judge(conversation)
 
-    # continue を含まない、または continue と stop の両方を含む場合は何も返さない
-    if "continue" not in verdict or "stop" in verdict:
+    try:
+        save_judgement(payload["session_id"], conversation, judgement)
+    except OSError as exc:
+        # 記録の失敗によって判定を無効にしない
+        print(f"auto-continue: 判定を記録できませんでした: {exc}", file=sys.stderr)
+
+    if judgement.verdict != "continue":
         return 0
 
     output = json.dumps({"decision": "block", "reason": CONTINUE_REASON}, ensure_ascii=False)

@@ -133,8 +133,9 @@ subagent 起動時に発火し、`CLAUDE_PLUGIN_ROOT` と `CLAUDE_PLUGIN_DATA` �
 | 1 | `stop_hook_active` が真で、最後の block の後にエージェントがツールを使用していなければ何もしない |
 | 2 | 実行中のバックグラウンドタスクがあれば何もしない |
 | 3 | transcript からユーザの入力を取得できなければ何もしない |
-| 4 | 直近の会話を Haiku に渡し、`continue` / `stop` を判定させる |
-| 5 | `continue` を含み、かつ `stop` を含まない場合のみ block を返す |
+| 4 | 直近の会話を Haiku に渡し、当てはまる手順の番号、理由、`continue` / `stop` の判定を出力させる |
+| 5 | 判定の内容を記録する |
+| 6 | 判定が `continue` の場合のみ block を返す |
 
 block 時は、次の形式で出力する。`reason` は固定の文言で、`bin/auto-continue.py` の `CONTINUE_REASON` に定義する。
 
@@ -175,7 +176,28 @@ payload の `background_tasks` が空かどうかで判定する。この配列�
 
 判定は `claude -p --safe-mode --model haiku --effort medium --max-turns 1 --tools "" --no-session-persistence` を別プロセスとして起動して行う。`--safe-mode` は子プロセス側のプラグインとフックを無効化するため、このフック自身が再帰的に起動することはない。判定に不要なツールの使用とセッションの保存は無効にする。
 
-`claude` が PATH に無い場合、および判定結果が `continue` を含まない、または `continue` と `stop` の両方を含む場合は何も出力せず、エージェントはそのまま停止する。
+`claude` が PATH に無い場合、および判定の出力を解釈できない場合は何も出力せず、エージェントはそのまま停止する。
+
+### 判定の記録
+
+判定のたびに、`${CLAUDE_PLUGIN_DATA}/auto-continue/<YYYY-MM-DD>.jsonl` に 1 行を追記する。`stop` と判定した場合も記録する。30 日より古いファイルは、記録時に削除する。
+
+| 項目 | 内容 |
+|---|---|
+| `timestamp` | 判定した日時 |
+| `session_id` | 停止したセッションの ID |
+| `plugin_version` | プラグインのバージョン |
+| `verdict` | `continue` または `stop`。判定の出力を解釈できない場合は空文字 |
+| `step` | 判定を確定した `JUDGE_PROMPT` の手順の番号 |
+| `reason` | Haiku が出力した判定の理由。判定の出力を解釈できない場合は出力の全文 |
+| `conversation` | 判定に渡した会話 |
+
+次のコマンドで、続行させた判定の理由を一覧できる。
+
+```bash
+jq -r 'select(.verdict == "continue") | [.timestamp, .session_id, .step, .reason] | @tsv' \
+  ~/.claude/plugins/data/cecropia-claude-forest/auto-continue/*.jsonl
+```
 
 ### 無効化
 
