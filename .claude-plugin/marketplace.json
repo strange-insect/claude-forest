@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "cecropia",
-      "version": "0.0.14",
+      "version": "0.0.15",
       "description": "よく使う機能の基本セット",
       "category": "productivity",
       "author": {
