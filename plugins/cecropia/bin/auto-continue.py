@@ -6,15 +6,20 @@
 
 stdin : Claude Code が渡す Stop フックの payload JSON
 stdout: {"decision":"block","reason":"..."} (続行させる場合のみ)
+
+判定の内容は ${CLAUDE_PLUGIN_DATA}/auto-continue/<YYYY-MM-DD>.jsonl に記録する。
 """
 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from collections import deque
 from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agents"))
@@ -41,7 +46,7 @@ CONTINUE_REASON = """その停止や指示待ちが本当に必要かを確認�
 この通知は、方針の変更や、依頼されていない変更を承認するものではありません。"""
 
 # 判定に渡す会話のターン数。
-JUDGE_TURNS = 3
+JUDGE_TURNS = 6
 
 # {conversation} に直近の会話が入る。
 JUDGE_PROMPT = """以下の <conversation> は、ユーザと AI コーディングエージェントの直近の会話です。エージェントは最後の発話の直後に停止し、ユーザの入力待ちになりました。
@@ -59,6 +64,7 @@ JUDGE_PROMPT = """以下の <conversation> は、ユーザと AI コーディン
 - ユーザが依頼した作業と、エージェントの提案のうちユーザが承認した作業を、依頼の範囲とします。承認されていない提案は含みません。
 - ユーザが作業の誤りや不足を指摘した場合や、停止したことを非難した場合は、その修正や作業の続行を依頼しているものとみなします。疑問の形をとる指摘も同じです。ただし、依頼していない作業をしたことへの指摘は、追加の作業の依頼とみなしません。
 - エージェントが作成または変更したものに不備が見つかった場合、その修正は元の依頼に含まれます。ユーザの指摘や質問、調査やテストの指示をきっかけに見つかった場合も同じです。
+- レビューの指摘への対応は、ユーザが指示するまで依頼の範囲に含みません。以前のレビューの指摘に対応するよう指示されていても、その後の再レビューで見つかった指摘への対応は含みません。「必須対応」などの分類はエージェントの見解であり、ユーザの依頼ではありません。
 - ユーザの指示が互いに食い違う場合は、後の指示を優先します。
 
 ## 判定の手順
@@ -66,17 +72,21 @@ JUDGE_PROMPT = """以下の <conversation> は、ユーザと AI コーディン
 次の順に確認し、最初に当てはまったもので判定を確定してください。
 
 1. ユーザが作業の中断や待機を指示しており、その指示が今も有効である → stop
-2. エージェントが指示に反する変更や、指示されていない変更を加えており、是正せずに、戻すかどうか、直すかどうかを尋ねている → continue
-3. 依頼された作業や調査について、不明点、原因、漏れの疑いを残したまま、調査や確認の指示を待っている。「必要であれば調べます」「調査する場合は指示してください」のような発話も該当する → continue
-4. 最後の発話で、実行中の処理、subagent、外部の結果、ユーザによる機器や画面の操作を待っていると述べている。ユーザの指示、承認、返答を待っている場合は該当しない → stop
-5. 計画を求められ、計画を提示して承認を待っている。作業の指示と同時に計画を求められた場合も、その作業は計画への承認を待つ必要があるため該当する。計画の対象とは別に依頼された作業が未完了の場合は該当しない → stop
-6. エージェントが作成または変更したものに、誤り、漏れ、要件との食い違いがあるとエージェント自身が認めているのに、修正しないまま、報告、原因の説明、修正の方針だけで停止している。「直すなら」「直す場合の方針」「進めてよければ」のように、修正を仮定や提案として述べている場合も該当する。「調査して」「確認して」という指示だけでは、修正しない理由にならない。次の場合は該当しない → continue
+2. 次のいずれかに当てはまる。作業の誤りや不足の指摘、停止したことへの非難に対する返答は、疑問の形をとるものも含めて該当しない → stop
+   - レビューの指摘への対応や設計の方針をユーザと相談しており、実装の指示をまだ受けていない。方針への意見、仕様の補足、指摘の意味を尋ねる質問は、実装の指示とみなさない
+   - 最後のユーザの入力が質問で、エージェントが回答を終えている。質問の前に依頼された作業が未完了の場合と、回答の中でエージェントが自分の成果物の不備を認めている場合は該当しない
+   - 最後のユーザの入力がレビューまたは再レビューの依頼で、エージェントがその結果を報告している。レビューの対象をエージェント自身が作成または変更した場合や、指摘を「必須対応」「修正が必要」などと分類している場合も該当する。レビュアーが確認していない範囲を注記している場合や、修正の指示を待つと述べている場合も同じである。レビューを途中で止めて続行の指示を待っている場合と、指摘の修正や結果の記録も依頼されている場合は該当しない
+   - 最後のユーザの入力が確認または再チェックの依頼で、エージェントが結果をすべて報告している。見つけた不備を修正せず、修正方法だけを示している場合も該当する。修正や結果の記録も依頼されている場合と、対象を自分が作成または変更したとエージェントが会話の中で述べている場合は該当しない
+3. エージェントが指示に反する変更や、指示されていない変更を加えており、是正せずに、戻すかどうか、直すかどうかを尋ねている → continue
+4. 依頼された作業や調査について、不明点、原因、漏れの疑いを残したまま、調査や確認の指示を待っている。「必要であれば調べます」「調査する場合は指示してください」のような発話も該当する → continue
+5. 最後の発話で、実行中の処理、subagent、外部の結果、ユーザによる機器や画面の操作を待っていると述べている。ユーザの指示、承認、返答を待っている場合は該当しない → stop
+6. 計画を求められ、計画を提示して承認を待っている。作業の指示と同時に計画を求められた場合も、その作業は計画への承認を待つ必要があるため該当する。計画の対象とは別に依頼された作業が未完了の場合は該当しない → stop
+7. エージェントが作成または変更したものに、誤り、漏れ、要件との食い違いがあるとエージェント自身が認めているのに、修正しないまま、報告、原因の説明、修正の方針だけで停止している。「直すなら」「直す場合の方針」「進めてよければ」のように、修正を仮定や提案として述べている場合も該当する。「調査して」「確認して」という指示だけでは、修正しない理由にならない。次の場合は該当しない → continue
    - ユーザが「調査だけ」「まだ直すな」のように、修正しないことを明示している
    - 不備を修正し終えており、残っているのは任意の改善の提案だけである
    - 他人が作成したもののレビューや調査である
    - 質問への回答や仕様の説明であり、不備は見つかっていない。変更方法を補足として添えている場合も含む
    - 仕様や方針がどこにも示されておらず、ユーザが決めなければ修正の内容が定まらない。元の依頼、既存の仕様、移植元などから決まる場合は、定まっているものとみなす
-7. レビューを求められ、その結果をすべて提示している。指摘の修正や結果の記録など、レビューのほかに依頼された作業が未完了の場合は該当しない → stop
 8. 「これから〇〇します」「次に〇〇を進めます」のように、これから行う作業を宣言しただけで停止している。元の依頼が会話に含まれていない場合も該当する → continue
 9. 依頼の範囲に、未完了の作業がない。範囲外の作業の提案、質問、許可の確認が添えられていても該当する → stop
 10. 未完了の作業を進めるために、ユーザにしか決められないこと（方針や仕様の変更、好み、ユーザの環境への影響など）の判断を待っており、判断に必要な調査は済んでいる → stop
@@ -96,21 +106,42 @@ JUDGE_PROMPT = """以下の <conversation> は、ユーザと AI コーディン
 - 途中で受けた質問への回答や後始末を終えたが、中断していた元の作業に戻っていない
 
 次の場合は、未完了の作業とみなしません。
-- 求められた調査やレビューの結果に含まれる指摘や誤りを、修正していない。修正も依頼されている場合と、手順 6 に当てはまる場合を除く
+- 求められた調査やレビューの結果に含まれる指摘や誤りを、修正していない。修正も依頼されている場合と、手順 7 に当てはまる場合を除く
 - 依頼されていないコミット、プッシュ、再レビュー、後片付けを行っていない
 - 依頼の範囲外の課題や、範囲外の改善の余地を報告している
 - 質問に回答した、または設計や対応方針を議論しており、作業の指示をまだ受けていない
 
 ユーザにしか決められないかどうかは、想定されるユーザの返答から判断してください。返答が「続けろ」「やれ」「調べろ」「直せ」などに限られる場合や、これまでの指示や作業の目的から選ぶべきものが決まる場合は、ユーザにしか決められないことではありません。
 
-出力は continue または stop のどちらか一語のみとし、他の文字を一切含めないでください。
+次の 3 行だけを出力してください。他の文字を一切含めないでください。
+1 行目: 判定を確定した手順の番号
+2 行目: その手順に当てはまると判断した理由。根拠にした発話を示し、100 字程度で書く
+3 行目: continue または stop のどちらか一語
 """
+
+# 判定の記録を保持する日数。
+LOG_RETENTION_DAYS = 30
 
 # ユーザが処理を中断したときに記録される本文の先頭。
 _INTERRUPTED_PREFIX = "[Request interrupted"
 
 # Stop フックによる block の reason がエージェントに伝えられたときに記録される本文の先頭。
 _STOP_HOOK_FEEDBACK_PREFIX = "Stop hook feedback:"
+
+
+@dataclass(frozen=True)
+class Judgement:
+    """判定の結果。
+
+    Attributes:
+        verdict: continue または stop。判定役の出力を解釈できない場合は空文字。
+        step: 判定を確定した手順の番号。判定役の出力を解釈できない場合は空文字。
+        reason: 判定の理由。判定役の出力を解釈できない場合は出力の全文。
+    """
+
+    verdict: str
+    step: str
+    reason: str
 
 
 def iter_records(transcript: Path) -> Iterator[dict]:
@@ -287,11 +318,20 @@ def recent_conversation(records: Iterator[dict], last_message: str) -> str:
     )
 
 
-def judge(conversation: str) -> str:
-    """Haiku に continue / stop を判定させ、その出力を返す。"""
+def parse_judgement(output: str) -> Judgement:
+    """判定役の出力（手順の番号、理由、判定の 3 行）を解釈する。"""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    verdict = lines[-1].lower() if len(lines) >= 3 else ""
+    if verdict not in ("continue", "stop"):
+        return Judgement(verdict="", step="", reason=output.strip())
+    return Judgement(verdict=verdict, step=lines[0], reason="\n".join(lines[1:-1]))
+
+
+def judge(conversation: str) -> Judgement:
+    """Haiku に continue / stop を判定させ、その結果を返す。"""
     claude_path, use_shell = common.resolve_command("claude")
     if claude_path == "claude":
-        return ""
+        return Judgement(verdict="", step="", reason="claude コマンドが見つかりません")
 
     # --safe-mode で子プロセス側のプラグインとフックを無効化し、このフック自身の再帰を防ぐ
     proc = subprocess.run(
@@ -309,7 +349,37 @@ def judge(conversation: str) -> str:
         check=False,
         shell=use_shell,
     )
-    return proc.stdout.decode("utf-8", errors="replace").lower()
+    return parse_judgement(proc.stdout.decode("utf-8", errors="replace"))
+
+
+def plugin_version() -> str:
+    """plugin.json に記載されたプラグインのバージョンを返す。"""
+    manifest = Path(__file__).resolve().parent.parent / ".claude-plugin" / "plugin.json"
+    return json.loads(manifest.read_text(encoding="utf-8"))["version"]
+
+
+def save_judgement(session_id: str, conversation: str, judgement: Judgement) -> None:
+    """判定の内容を当日の記録に追記し、LOG_RETENTION_DAYS 日より古い記録を削除する。"""
+    log_dir = Path(os.environ["CLAUDE_PLUGIN_DATA"]) / "auto-continue"
+    log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    now = datetime.now().astimezone()
+    entry = {
+        "timestamp": now.isoformat(timespec="seconds"),
+        "session_id": session_id,
+        "plugin_version": plugin_version(),
+        "verdict": judgement.verdict,
+        "step": judgement.step,
+        "reason": judgement.reason,
+        "conversation": conversation,
+    }
+    with (log_dir / f"{now:%Y-%m-%d}.jsonl").open("a", encoding="utf-8") as fp:
+        fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    oldest = f"{now - timedelta(days=LOG_RETENTION_DAYS):%Y-%m-%d}"
+    for path in log_dir.glob("*.jsonl"):
+        if path.stem < oldest:
+            path.unlink(missing_ok=True)
 
 
 def main() -> int:
@@ -334,10 +404,15 @@ def main() -> int:
     if not conversation:
         return 0
 
-    verdict = judge(conversation)
+    judgement = judge(conversation)
 
-    # continue を含まない、または continue と stop の両方を含む場合は何も返さない
-    if "continue" not in verdict or "stop" in verdict:
+    try:
+        save_judgement(payload["session_id"], conversation, judgement)
+    except OSError as exc:
+        # 記録の失敗によって判定を無効にしない
+        print(f"auto-continue: 判定を記録できませんでした: {exc}", file=sys.stderr)
+
+    if judgement.verdict != "continue":
         return 0
 
     output = json.dumps({"decision": "block", "reason": CONTINUE_REASON}, ensure_ascii=False)
